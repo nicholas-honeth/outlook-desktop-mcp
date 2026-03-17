@@ -61,7 +61,7 @@ mcp = FastMCP(
     "outlook-desktop-mcp",
     instructions=(
         "This MCP server gives you full access to Microsoft Outlook Desktop on "
-        "Windows via COM automation. It can send emails, read inbox messages, "
+        "Windows via COM automation. It can create email drafts, read inbox messages, "
         "search across folders, mark messages as read/unread, move messages "
         "between folders (including archive), reply to emails, and list the "
         "complete folder hierarchy.\n\n"
@@ -71,7 +71,7 @@ mcp = FastMCP(
         "PREREQUISITE: Outlook Desktop (Classic) must be running. The new/modern "
         "Outlook (olk.exe) is NOT supported — only the classic OUTLOOK.EXE.\n\n"
         "AVAILABLE TOOL CATEGORIES:\n"
-        "- Email: send, list, read, search, reply, mark read/unread, move, attachments\n"
+        "- Email: draft, list, read, search, reply, mark read/unread, move, attachments\n"
         "- Calendar: list events, create appointments/meetings, update, delete, "
         "respond to invites, search events\n"
         "- Tasks: create, list, complete, update, delete to-do items\n"
@@ -105,11 +105,11 @@ def _resolve_folder(namespace, folder_name: str):
 
 
 # =====================================================================
-# TOOL 1: send_email
+# TOOL 1: create_draft
 # =====================================================================
 
 @mcp.tool()
-async def send_email(
+async def create_draft(
     to: str,
     subject: str,
     body: str,
@@ -117,10 +117,11 @@ async def send_email(
     bcc: str = "",
     html_body: str = "",
 ) -> str:
-    """Send an email using the user's Outlook account.
+    """Create an Outlook email draft using the user's Outlook account.
 
-    Creates and sends an email immediately through the default Outlook profile.
-    The email will appear in the user's Sent Items folder after sending.
+    Creates an email with the same fields as a sent message, but saves it to
+    the user's Drafts folder instead of sending it. The saved draft is marked
+    as unread so it remains visible for later review and manual sending.
 
     Args:
         to: One or more recipient email addresses, separated by semicolons.
@@ -136,7 +137,7 @@ async def send_email(
     Returns:
         A confirmation message with subject and recipients, or an error.
     """
-    def _send(outlook, namespace, to, subject, body, cc, bcc, html_body):
+    def _create_draft(outlook, namespace, to, subject, body, cc, bcc, html_body):
         mail = outlook.CreateItem(OL_MAIL_ITEM)
         mail.To = to
         mail.Subject = subject
@@ -147,13 +148,14 @@ async def send_email(
             mail.BCC = bcc
         if html_body:
             mail.HTMLBody = html_body
-        mail.Send()
-        return f"Email sent: '{subject}' to {to}"
+        mail.UnRead = True
+        mail.Save()
+        return f"Draft created: '{subject}' to {to} (saved to Drafts as unread)"
 
     try:
-        return await bridge.call(_send, to, subject, body, cc, bcc, html_body)
+        return await bridge.call(_create_draft, to, subject, body, cc, bcc, html_body)
     except Exception as e:
-        return f"Error sending email: {format_com_error(e)}"
+        return f"Error creating draft: {format_com_error(e)}"
 
 
 # =====================================================================

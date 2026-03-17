@@ -68,18 +68,19 @@ def test_filter_unread(namespace):
     return unread.Count
 
 
-def test_send_email(outlook):
-    """Test 5: Create and send a test email to self."""
+def test_create_draft(outlook):
+    """Test 5: Create and save a test email draft."""
     mail = outlook.CreateItem(0)  # 0 = olMailItem
     mail.To = "user@example.com"
     mail.Subject = "Outlook Desktop MCP - COM Test"
     mail.Body = (
         "This is an automated test from the Outlook Desktop MCP COM validation.\n"
         f"Sent at: {time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-        "\nIf you received this, COM send_email works."
+        "\nIf you see this in Drafts, COM create_draft works."
     )
-    mail.Send()
-    log("  Email sent to user@example.com")
+    mail.UnRead = True
+    mail.Save()
+    log("  Draft saved to Drafts for user@example.com")
 
 
 def test_mark_read_unread(namespace):
@@ -173,7 +174,7 @@ def main():
         ("List Default Folders", lambda: test_list_folders(namespace)),
         ("Read Inbox (top 5)", lambda: test_read_inbox(namespace)),
         ("Filter Unread Emails", lambda: test_filter_unread(namespace)),
-        ("Send Test Email", lambda: test_send_email(outlook)),
+        ("Create Test Draft", lambda: test_create_draft(outlook)),
         ("Mark Read/Unread Cycle", lambda: test_mark_read_unread(namespace)),
         ("Move to Archive & Back", lambda: test_move_to_archive(namespace)),
         ("Search by Subject", lambda: test_search(namespace)),

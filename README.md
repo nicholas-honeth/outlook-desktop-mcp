@@ -6,7 +6,7 @@
 
 **Turn your running Outlook Desktop into an MCP server with 29 tools.** No Microsoft Graph API, no Entra app registration, no OAuth tokens — just your local Outlook and the authentication you already have.
 
-Any MCP client (Claude Code, Claude Desktop, etc.) can then send emails, manage your calendar, create tasks, handle attachments, and more — all through your existing Outlook session.
+Any MCP client (Claude Code, Claude Desktop, etc.) can then create email drafts, manage your calendar, create tasks, handle attachments, and more — all through your existing Outlook session.
 
 ## Quick Start
 
@@ -61,7 +61,7 @@ All tool descriptions are optimized for LLM tool discovery — Claude understand
 
 | Tool | Description |
 |------|-------------|
-| `send_email` | Send an email with To/CC/BCC, plain text or HTML body |
+| `create_draft` | Create an unread draft email with To/CC/BCC, plain text or HTML body |
 | `list_emails` | List recent emails from any folder, with optional unread filter |
 | `read_email` | Read full email content by entry ID or subject search |
 | `search_emails` | Full-text search across email subjects and bodies |
@@ -144,7 +144,7 @@ Once registered, just talk to Claude naturally:
 
 - *"Show me my 10 most recent inbox emails"*
 - *"Read the email from Taylor about MLADS"*
-- *"Send an email to alice@example.com about the project update"*
+- *"Create a draft email to alice@example.com about the project update"*
 - *"What's on my calendar this week?"*
 - *"Create a meeting with bob@example.com tomorrow at 2pm for 30 minutes"*
 - *"Save the attachment from that email to my Downloads folder"*
@@ -183,8 +183,8 @@ outlook-desktop-mcp/
       formatting.py        # Email, event, and task data extraction
       errors.py            # COM error formatting
   tests/
-    phase1_com_test.py     # Email COM validation
-    phase3_mcp_test.py     # Email MCP test
+    phase1_com_test.py     # Email draft COM validation
+    phase3_mcp_test.py     # Email draft MCP test
     calendar_com_test.py   # Calendar COM validation
     calendar_mcp_test.py   # Calendar MCP test
     extras_com_test.py     # Tasks/attachments/categories/rules/OOF COM test

@@ -57,7 +57,7 @@ async def run_tests():
                     log(f"    - {t.name}: {desc}")
 
                 expected = [
-                    "send_email", "list_emails", "read_email", "mark_as_read",
+                    "create_draft", "list_emails", "read_email", "mark_as_read",
                     "mark_as_unread", "move_email", "reply_email",
                     "list_folders", "search_emails",
                 ]
@@ -134,18 +134,18 @@ async def run_tests():
             except Exception as e:
                 log(f"  FAIL: {e}")
 
-            # ----- Test 6: send_email -----
+            # ----- Test 6: create_draft -----
             total += 1
-            log("\n--- Test 6: send_email ---")
+            log("\n--- Test 6: create_draft ---")
             try:
-                result = await session.call_tool("send_email", {
+                result = await session.call_tool("create_draft", {
                     "to": "user@example.com",
                     "subject": "Outlook Desktop MCP - Phase 3 MCP Test",
-                    "body": "Sent through the MCP server via stdio. If you see this, the MCP layer works!",
+                    "body": "Saved through the MCP server via stdio. If you see this in Drafts, the MCP layer works!",
                 })
                 content = result.content[0].text
                 log(f"  Result: {content}")
-                assert "sent" in content.lower()
+                assert "draft" in content.lower()
                 passed += 1
                 log("  PASS")
             except Exception as e:
