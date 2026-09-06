@@ -67,6 +67,14 @@ def format_event_summary(item) -> dict:
     }
 
 
+def _safe_response_status(item):
+    """ResponseStatus only exists on MeetingItem, not AppointmentItem."""
+    try:
+        return item.ResponseStatus
+    except Exception:
+        return None
+
+
 def format_event_full(item, body_max_length: int = 5000) -> dict:
     """Full event details including body."""
     result = format_event_summary(item)
@@ -76,7 +84,12 @@ def format_event_full(item, body_max_length: int = 5000) -> dict:
         item.ReminderMinutesBeforeStart if item.ReminderSet else None
     )
     result["categories"] = item.Categories or ""
-    result["response_status"] = RESPONSE_NAMES.get(item.ResponseStatus, "unknown")
+    response_status = _safe_response_status(item)
+    result["response_status"] = (
+        RESPONSE_NAMES.get(response_status, "unknown")
+        if response_status is not None
+        else "unknown"
+    )
     return result
 
 
