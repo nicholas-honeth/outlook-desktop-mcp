@@ -1,0 +1,7 @@
+# Normalise line endings so a Windows checkout doesn't show every file as
+# modified. Text files are stored with LF in the repository and checked out
+# with LF, regardless of platform or editor.
+* text=auto eol=lf
+
+# Windows batch launcher: cmd.exe is happier with CRLF on disk.
+*.cmd text eol=crlf
