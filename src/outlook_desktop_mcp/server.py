@@ -10,6 +10,8 @@ Entry point: python -m outlook_desktop_mcp.server
 import sys
 import json
 import logging
+import html
+import re
 
 from mcp.server.fastmcp import FastMCP
 
@@ -72,8 +74,11 @@ mcp = FastMCP(
         "Outlook (olk.exe) is NOT supported — only the classic OUTLOOK.EXE.\n\n"
         "AVAILABLE TOOL CATEGORIES:\n"
         "- Email: draft, list, read, search, reply, mark read/unread, move, attachments\n"
-        "- Calendar: list events, create appointments/meetings, update, delete, "
-        "respond to invites, search events\n"
+        "- Calendar: list calendars, list events, create appointments/meetings, "
+        "update, delete, respond to invites, search events. Secondary calendars "
+        "(e.g. a personal one alongside the work calendar) are supported — "
+        "list_calendars shows the names, and list_events/search_events take a "
+        "`calendar` argument, defaulting to the main calendar\n"
         "- Tasks: create, list, complete, update, delete to-do items\n"
         "- Categories: list and set color categories on any item\n"
         "- Rules: list and manage mail rules\n"
@@ -87,21 +92,70 @@ bridge = OutlookBridge()
 
 # --- Helper: resolve folder by name ---
 
+def _find_child(folder, name: str):
+    """Find a direct subfolder of `folder` by case-insensitive name."""
+    name_lower = name.lower()
+    for i in range(folder.Folders.Count):
+        f = folder.Folders.Item(i + 1)
+        if f.Name.lower() == name_lower:
+            return f
+    return None
+
+
+def _find_recursive(folder, name: str):
+    """Breadth-first search for a subfolder named `name` anywhere under `folder`."""
+    match = _find_child(folder, name)
+    if match is not None:
+        return match
+    for i in range(folder.Folders.Count):
+        try:
+            child = folder.Folders.Item(i + 1)
+        except Exception:
+            continue
+        found = _find_recursive(child, name)
+        if found is not None:
+            return found
+    return None
+
+
 def _resolve_folder(namespace, folder_name: str):
-    """Resolve a folder name to an Outlook MAPIFolder object."""
-    folder_lower = folder_name.lower().strip()
+    """Resolve a folder name or path to an Outlook MAPIFolder object.
+
+    Accepts:
+    - A default-folder alias ("inbox", "sent", "drafts", ...).
+    - A top-level custom folder name (e.g. "Archive").
+    - A "/"- or "\\"-delimited path to reach a nested subfolder
+      (e.g. "Inbox/Projects").
+    - A bare subfolder name (e.g. "Projects"), resolved via a recursive
+      search of the whole mailbox if it isn't found at the top level.
+    """
+    folder_name = folder_name.strip()
+    parts = [p for p in re.split(r"[\\/]+", folder_name) if p]
+
+    if len(parts) > 1:
+        current = _resolve_folder(namespace, parts[0])
+        if current is None:
+            return None
+        for part in parts[1:]:
+            current = _find_child(current, part)
+            if current is None:
+                return None
+        return current
+
+    folder_lower = folder_name.lower()
 
     if folder_lower in FOLDER_NAME_TO_ENUM:
         return namespace.GetDefaultFolder(FOLDER_NAME_TO_ENUM[folder_lower])
 
-    # Search root folders by name (handles Archive, custom folders)
+    # Search root folders by name (handles Archive, custom top-level folders)
     root = namespace.DefaultStore.GetRootFolder()
-    for i in range(root.Folders.Count):
-        f = root.Folders.Item(i + 1)
-        if f.Name.lower() == folder_lower:
-            return f
+    match = _find_child(root, folder_name)
+    if match is not None:
+        return match
 
-    return None
+    # Fall back to a recursive search of the whole store, so a bare name
+    # like "Projects" resolves even when it's a subfolder (e.g. Inbox/Projects).
+    return _find_recursive(root, folder_name)
 
 
 # =====================================================================
@@ -122,6 +176,7 @@ async def create_draft(
     Creates an email with the same fields as a sent message, but saves it to
     the user's Drafts folder instead of sending it. The saved draft is marked
     as unread so it remains visible for later review and manual sending.
+    The draft also includes the user's default Outlook signature.
 
     Args:
         to: One or more recipient email addresses, separated by semicolons.
@@ -135,22 +190,80 @@ async def create_draft(
             the email as HTML. The plain-text body serves as fallback.
 
     Returns:
-        A confirmation message with subject and recipients, or an error.
+        A confirmation message with subject/recipients and resolution status,
+        or an error.
     """
     def _create_draft(outlook, namespace, to, subject, body, cc, bcc, html_body):
         mail = outlook.CreateItem(OL_MAIL_ITEM)
         mail.To = to
         mail.Subject = subject
-        mail.Body = body
         if cc:
             mail.CC = cc
         if bcc:
             mail.BCC = bcc
+
+        # Force Outlook to initialize compose defaults (including signature).
+        mail.GetInspector
+        signature_html = mail.HTMLBody or ""
+
         if html_body:
-            mail.HTMLBody = html_body
+            if signature_html:
+                mail.HTMLBody = f"{html_body}<br><br>{signature_html}"
+            else:
+                mail.HTMLBody = html_body
+        else:
+            if signature_html:
+                body_html = html.escape(body).replace("\n", "<br>")
+                mail.HTMLBody = f"{body_html}<br><br>{signature_html}"
+            else:
+                mail.Body = body
+
+        recipients = mail.Recipients
+        recipients.ResolveAll()
+
+        resolved_to = []
+        unresolved_to = []
+        resolved_cc = []
+        unresolved_cc = []
+
+        for i in range(recipients.Count):
+            recipient = recipients.Item(i + 1)
+            recipient_text = recipient.Name or recipient.Address or "<unknown>"
+            target = recipient.Type
+            if recipient.Resolved:
+                if target == 1:
+                    resolved_to.append(recipient_text)
+                elif target == 2:
+                    resolved_cc.append(recipient_text)
+            else:
+                if target == 1:
+                    unresolved_to.append(recipient_text)
+                elif target == 2:
+                    unresolved_cc.append(recipient_text)
+
         mail.UnRead = True
         mail.Save()
-        return f"Draft created: '{subject}' to {to} (saved to Drafts as unread)"
+
+        resolution_summary = (
+            f"To resolved={len(resolved_to)}, unresolved={len(unresolved_to)}; "
+            f"Cc resolved={len(resolved_cc)}, unresolved={len(unresolved_cc)}"
+        )
+        resolved_details = (
+            f" Resolved To: {', '.join(resolved_to) or 'none'}; "
+            f"Resolved Cc: {', '.join(resolved_cc) or 'none'}"
+        )
+        unresolved_details = ""
+        if unresolved_to or unresolved_cc:
+            unresolved_details = (
+                f" Unresolved To: {', '.join(unresolved_to) or 'none'}; "
+                f"Unresolved Cc: {', '.join(unresolved_cc) or 'none'}"
+            )
+
+        return (
+            f"Draft created: '{subject}' to {to} "
+            f"(saved to Drafts as unread with default signature). "
+            f"{resolution_summary}.{resolved_details}{unresolved_details}"
+        )
 
     try:
         return await bridge.call(_create_draft, to, subject, body, cc, bcc, html_body)
@@ -536,6 +649,117 @@ def _parse_date(date_str: str) -> datetime:
     return datetime.fromisoformat(date_str)
 
 
+# --- Helper: resolve a calendar folder by name ---
+
+def _resolve_calendar(namespace, calendar_name: str = ""):
+    """Resolve a calendar name to an Outlook MAPIFolder holding appointments.
+
+    An empty/blank name returns the default Calendar folder, so existing
+    callers keep their current behaviour.
+
+    A name is resolved by trying, in order:
+    - A direct subfolder of the default Calendar (e.g. "Social", "Personal").
+    - The general folder resolver, which also accepts an explicit path
+      ("Calendar/Social") or a top-level calendar folder in the store.
+
+    Raises ValueError if the name can't be resolved, or resolves to a folder
+    that doesn't hold appointments (so pointing at "Inbox" fails clearly
+    instead of returning nothing).
+    """
+    default_calendar = namespace.GetDefaultFolder(OL_FOLDER_CALENDAR)
+
+    if not calendar_name or not calendar_name.strip():
+        return default_calendar
+
+    calendar_name = calendar_name.strip()
+
+    target = _find_child(default_calendar, calendar_name)
+    if target is None:
+        target = _resolve_folder(namespace, calendar_name)
+
+    if target is None:
+        raise ValueError(
+            f"Calendar '{calendar_name}' not found. "
+            "Use list_calendars to see the available calendar names."
+        )
+
+    try:
+        item_type = target.DefaultItemType
+    except Exception:
+        item_type = None
+
+    if item_type is not None and item_type != OL_APPOINTMENT_ITEM:
+        raise ValueError(
+            f"Folder '{calendar_name}' is not a calendar folder. "
+            "Use list_calendars to see the available calendar names."
+        )
+
+    return target
+
+
+# =====================================================================
+# TOOL 9b: list_calendars
+# =====================================================================
+
+@mcp.tool()
+async def list_calendars() -> str:
+    """List the calendars available in Outlook.
+
+    Returns the default calendar plus any secondary calendars configured
+    under it (e.g. "Personal", a shared or subscribed calendar). Each entry
+    has name, path, item_count, and is_default.
+
+    Pass a name (or path) from these results as the `calendar` argument to
+    list_events or search_events to read that calendar instead of the
+    default one.
+
+    Returns:
+        JSON array of calendar objects.
+    """
+    def _list(outlook, namespace):
+        default_calendar = namespace.GetDefaultFolder(OL_FOLDER_CALENDAR)
+
+        results = [{
+            "name": default_calendar.Name,
+            "path": default_calendar.Name,
+            "item_count": default_calendar.Items.Count,
+            "is_default": True,
+        }]
+
+        def walk(folder, prefix):
+            for i in range(folder.Folders.Count):
+                try:
+                    child = folder.Folders.Item(i + 1)
+                except Exception:
+                    continue
+                try:
+                    if child.DefaultItemType != OL_APPOINTMENT_ITEM:
+                        continue
+                except Exception:
+                    continue
+                path = f"{prefix}/{child.Name}"
+                try:
+                    item_count = child.Items.Count
+                except Exception:
+                    item_count = None
+                results.append({
+                    "name": child.Name,
+                    "path": path,
+                    "item_count": item_count,
+                    "is_default": False,
+                })
+                walk(child, path)
+
+        walk(default_calendar, default_calendar.Name)
+
+        return json.dumps(results, indent=2, default=str)
+
+    try:
+        return await bridge.call(_list)
+    except Exception as e:
+        return f"Error listing calendars: {format_com_error(e)}"
+
+
 # =====================================================================
 # TOOL 10: list_events
 # =====================================================================
@@ -545,6 +769,7 @@ async def list_events(
     start_date: str = "",
     end_date: str = "",
     count: int = 20,
+    calendar: str = "",
 ) -> str:
     """List upcoming calendar events from Outlook.
 
@@ -561,13 +786,17 @@ async def list_events(
             or "2026-02-25 09:00"). Default: now.
         end_date: End of date range. Default: 7 days from start_date.
         count: Maximum number of events to return. Default 20.
+        calendar: Which calendar to read. Default: the main Outlook calendar.
+            Accepts a secondary calendar's name (e.g. "Personal"), an explicit
+            path ("Calendar/Personal"), or a top-level calendar folder.
+            Use list_calendars to see the available names.
 
     Returns:
         JSON array of event summary objects.
     """
-    def _list(outlook, namespace, start_date, end_date, count):
-        calendar = namespace.GetDefaultFolder(OL_FOLDER_CALENDAR)
-        items = calendar.Items
+    def _list(outlook, namespace, start_date, end_date, count, calendar):
+        target = _resolve_calendar(namespace, calendar)
+        items = target.Items
 
         # CRITICAL ORDER: Sort BEFORE IncludeRecurrences BEFORE Restrict
         items.Sort("[Start]")
@@ -596,7 +825,9 @@ async def list_events(
         return json.dumps(results, indent=2, default=str)
 
     try:
-        return await bridge.call(_list, start_date, end_date, count)
+        return await bridge.call(_list, start_date, end_date, count, calendar)
+    except ValueError as e:
+        return f"Error listing events: {e}"
     except Exception as e:
         return f"Error listing events: {format_com_error(e)}"
 
@@ -931,6 +1162,7 @@ async def search_events(
     start_date: str = "",
     end_date: str = "",
     count: int = 10,
+    calendar: str = "",
 ) -> str:
     """Search for calendar events by keyword.
 
@@ -944,13 +1176,17 @@ async def search_events(
             days ago.
         end_date: End of search range. Default: 30 days from now.
         count: Maximum results to return. Default 10.
+        calendar: Which calendar to search. Default: the main Outlook calendar.
+            Accepts a secondary calendar's name (e.g. "Personal"), an explicit
+            path ("Calendar/Personal"), or a top-level calendar folder.
+            Use list_calendars to see the available names.
 
     Returns:
         JSON array of matching event summaries.
     """
-    def _search(outlook, namespace, query, start_date, end_date, count):
-        calendar = namespace.GetDefaultFolder(OL_FOLDER_CALENDAR)
-        items = calendar.Items
+    def _search(outlook, namespace, query, start_date, end_date, count, calendar):
+        target = _resolve_calendar(namespace, calendar)
+        items = target.Items
         items.Sort("[Start]")
         items.IncludeRecurrences = True
 
@@ -977,7 +1213,9 @@ async def search_events(
         return json.dumps(results, indent=2, default=str)
 
     try:
-        return await bridge.call(_search, query, start_date, end_date, count)
+        return await bridge.call(_search, query, start_date, end_date, count, calendar)
+    except ValueError as e:
+        return f"Error searching events: {e}"
     except Exception as e:
         return f"Error searching events: {format_com_error(e)}"
 

@@ -61,7 +61,7 @@ All tool descriptions are optimized for LLM tool discovery — Claude understand
 
 | Tool | Description |
 |------|-------------|
-| `create_draft` | Create an unread draft email with To/CC/BCC, plain text or HTML body |
+| `create_draft` | Create an unread draft with default signature, and resolve/report To/CC recipients |
 | `list_emails` | List recent emails from any folder, with optional unread filter |
 | `read_email` | Read full email content by entry ID or subject search |
 | `search_emails` | Full-text search across email subjects and bodies |
@@ -71,10 +71,11 @@ All tool descriptions are optimized for LLM tool discovery — Claude understand
 | `move_email` | Move an email to Archive, Trash, or any folder |
 | `list_folders` | Browse the complete folder hierarchy with item counts |
 
-### Calendar (8 tools)
+### Calendar (9 tools)
 
 | Tool | Description |
 |------|-------------|
+| `list_calendars` | List the default calendar plus any secondary calendars |
 | `list_events` | List upcoming events with recurring occurrence support |
 | `get_event` | Read full event details by entry ID |
 | `create_event` | Create a personal calendar appointment |
@@ -83,6 +84,13 @@ All tool descriptions are optimized for LLM tool discovery — Claude understand
 | `delete_event` | Delete an appointment or cancel a meeting (sends notices) |
 | `respond_to_meeting` | Accept, decline, or tentatively accept a meeting invite |
 | `search_events` | Search calendar events by keyword within a date range |
+
+**Secondary calendars:** `list_events` and `search_events` take an optional
+`calendar` argument. Omit it and you get the main Outlook calendar, exactly as
+before. Pass a secondary calendar's name (`"Personal"`), an explicit path
+(`"Calendar/Personal"`), or a top-level calendar folder to read that one
+instead — `list_calendars` shows what's available. Names are case-insensitive,
+and pointing at a non-calendar folder returns a clear error.
 
 ### Tasks (5 tools)
 

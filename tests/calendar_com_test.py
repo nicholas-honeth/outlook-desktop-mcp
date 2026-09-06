@@ -7,6 +7,7 @@ building the MCP layer. Requires Classic Outlook (Desktop) to be running.
 Run: .venv\\Scripts\\python tests\\calendar_com_test.py
 """
 import sys
+import os
 import time
 from datetime import datetime, timedelta
 
@@ -211,6 +212,52 @@ def test_search_events(namespace, keyword="MCP"):
     log(f"  Found {count} events matching '{keyword}'")
 
 
+def test_calendar_selection(namespace):
+    """Test 8: Enumerate secondary calendars and resolve them by name.
+
+    Covers the `calendar` argument on list_events/search_events: an empty
+    name must give the default calendar, a secondary calendar's bare name or
+    explicit path must resolve, and a non-calendar folder must be rejected.
+    """
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+    from outlook_desktop_mcp.server import _resolve_calendar
+
+    default_calendar = namespace.GetDefaultFolder(9)
+    secondary = []
+    for i in range(default_calendar.Folders.Count):
+        child = default_calendar.Folders.Item(i + 1)
+        if child.DefaultItemType == 1:  # olAppointmentItem
+            secondary.append(child.Name)
+    log(f"  Default calendar: {default_calendar.Name} ({default_calendar.Items.Count} items)")
+    log(f"  Secondary calendars: {secondary or 'none'}")
+
+    # Empty name must fall back to the default calendar (backwards compatible).
+    resolved = _resolve_calendar(namespace, "")
+    assert resolved.Name == default_calendar.Name, "empty name did not give default calendar"
+    log(f"  '' -> {resolved.Name} (default)")
+
+    # Each secondary calendar must resolve by bare name, by path, and case-insensitively.
+    for name in secondary:
+        for variant in (name, f"{default_calendar.Name}/{name}", name.lower()):
+            resolved = _resolve_calendar(namespace, variant)
+            assert resolved.Name == name, f"{variant!r} resolved to {resolved.Name!r}"
+        log(f"  '{name}' -> {name} ({resolved.Items.Count} items; name/path/case all OK)")
+
+    # A mail folder is not a calendar and must be rejected.
+    try:
+        _resolve_calendar(namespace, "Inbox")
+        raise AssertionError("Inbox was accepted as a calendar")
+    except ValueError as e:
+        log(f"  'Inbox' correctly rejected: {e}")
+
+    # An unknown name must be rejected.
+    try:
+        _resolve_calendar(namespace, "NoSuchCalendarHere")
+        raise AssertionError("unknown calendar name was accepted")
+    except ValueError as e:
+        log(f"  'NoSuchCalendarHere' correctly rejected: {e}")
+
+
 def main():
     log("=" * 60)
     log("Outlook Desktop MCP - Calendar COM Validation")
@@ -234,6 +281,7 @@ def main():
         ("Update Event", lambda: test_update_event(namespace)),
         ("Delete Event", lambda: test_delete_event(namespace)),
         ("Search Events", lambda: test_search_events(namespace)),
+        ("Calendar Selection (secondary calendars)", lambda: test_calendar_selection(namespace)),
     ]
 
     passed = 1  # Test 0 already passed
