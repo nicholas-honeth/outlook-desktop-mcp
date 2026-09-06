@@ -24,6 +24,10 @@ from outlook_desktop_mcp.utils.applescript_helpers import (
     DELIM,
     RECORD_DELIM,
 )
+from outlook_desktop_mcp.utils.outbound import (
+    ALLOW_SEND_ENV,
+    sending_allowed,
+)
 from datetime import datetime, timedelta
 
 # --- Logging (all to stderr, stdout is reserved for MCP JSON-RPC) ---
@@ -37,14 +41,27 @@ logger = logging.getLogger("outlook_desktop_mcp")
 
 # --- MCP Server ---
 
+_SENDING_NOTE = (
+    "Outbound sending is ENABLED on this server: send_email and reply_email "
+    "deliver immediately and cannot be recalled. Prefer create_draft and "
+    "reply_draft unless the user has explicitly asked you to send.\n\n"
+) if sending_allowed() else (
+    "Outbound sending is DISABLED on this server. There is no tool here that "
+    "can put a message in front of another person: compose with create_draft "
+    "and reply_draft, which save to the user's Drafts folder for them to "
+    "review and send. This is deliberate — do not look for a way around it; "
+    "tell the user to act in Outlook instead.\n\n"
+)
+
 mcp = FastMCP(
     "outlook-desktop-mcp",
     instructions=(
         "This MCP server gives you full access to Microsoft Outlook on macOS "
-        "via AppleScript automation. It can send emails, read inbox messages, "
+        "via AppleScript automation. It can draft emails, read inbox messages, "
         "search across folders, mark messages as read/unread, move messages "
         "between folders, reply to emails, manage calendar events, and "
         "manage tasks.\n\n"
+        + _SENDING_NOTE +
         "All operations use the locally running Outlook app — no "
         "Microsoft Graph API, no Entra app registration, no OAuth tokens needed. "
         "The user's existing Outlook session handles all authentication.\n\n"
@@ -52,7 +69,7 @@ mcp = FastMCP(
         "NOTE: entry_id values on macOS are numeric IDs (not hex strings like "
         "on Windows). They identify items within their folder context.\n\n"
         "AVAILABLE TOOL CATEGORIES:\n"
-        "- Email: send, list, read, search, reply, mark read/unread, move\n"
+        "- Email: draft, list, read, search, reply, mark read/unread, move\n"
         "- Calendar: list events, create appointments/meetings, update, delete, "
         "search events\n"
         "- Tasks: create, list, complete, delete to-do items\n"
@@ -62,6 +79,23 @@ mcp = FastMCP(
 )
 
 bridge = AppleScriptBridge()
+
+
+def _outbound_tool():
+    """Register a tool only when outbound sending is enabled.
+
+    When sending is disabled the function is left undecorated, so it never
+    reaches the MCP tool list and cannot be called at all. See utils.outbound.
+    """
+    def decorator(fn):
+        if sending_allowed():
+            return mcp.tool()(fn)
+        logger.info(
+            "Outbound sending disabled (%s not set): tool '%s' not registered",
+            ALLOW_SEND_ENV, fn.__name__,
+        )
+        return fn
+    return decorator
 
 
 # --- Helper: truncate long text ---
@@ -217,7 +251,7 @@ async def _ui_list_messages(bridge_obj, count: int = 10) -> list[dict]:
 # TOOL 1: send_email
 # =====================================================================
 
-@mcp.tool()
+@_outbound_tool()
 async def send_email(
     to: str,
     subject: str,
@@ -271,6 +305,70 @@ end tell'''
         return f"Email sent: '{subject}' to {to}"
     except Exception as e:
         return f"Error sending email: {e}"
+
+
+# =====================================================================
+# TOOL 1b: create_draft  (always available)
+# =====================================================================
+
+@mcp.tool()
+async def create_draft(
+    to: str,
+    subject: str,
+    body: str,
+    cc: str = "",
+    bcc: str = "",
+    html_body: str = "",
+) -> str:
+    """Compose an email and save it to Drafts without sending it.
+
+    Takes the same fields as send_email, but leaves the message in the user's
+    Drafts folder instead of sending. The user reviews it in Outlook and
+    presses Send when happy with it.
+
+    Prefer this over send_email whenever the user has not explicitly asked for
+    the message to go out immediately.
+
+    Args:
+        to: One or more recipient email addresses, separated by semicolons.
+            Example: "alice@example.com" or "alice@example.com; bob@example.com"
+        subject: The email subject line.
+        body: The plain-text body of the email. If html_body is also provided,
+            both are set and Outlook will prefer the HTML version.
+        cc: Optional. CC recipients, separated by semicolons.
+        bcc: Optional. BCC recipients, separated by semicolons.
+        html_body: Optional. HTML-formatted body. When provided, Outlook renders
+            the email as HTML. The plain-text body serves as fallback.
+
+    Returns:
+        A confirmation message with subject and recipients, or an error.
+    """
+    def _recipient_lines(addresses: str, kind: str) -> str:
+        lines = ""
+        for addr in addresses.split(";"):
+            addr = addr.strip()
+            if addr:
+                lines += f'make new {kind} at newMsg with properties {{email address:{{address:"{escape(addr)}"}}}}\n'
+        return lines
+
+    to_lines = _recipient_lines(to, "to recipient")
+    cc_lines = _recipient_lines(cc, "cc recipient") if cc else ""
+    bcc_lines = _recipient_lines(bcc, "bcc recipient") if bcc else ""
+
+    content_prop = f'html content:"{escape(html_body)}"' if html_body else f'content:"{escape(body)}"'
+
+    # Same as send_email without the trailing `send`: an outgoing message that
+    # is never sent stays in Drafts.
+    script = f'''tell application "Microsoft Outlook"
+    set newMsg to make new outgoing message with properties {{subject:"{escape(subject)}", {content_prop}}}
+    {to_lines}{cc_lines}{bcc_lines}
+end tell'''
+
+    try:
+        await bridge.run(script)
+        return f"Draft created: '{subject}' to {to} (saved to Drafts, not sent)"
+    except Exception as e:
+        return f"Error creating draft: {e}"
 
 
 # =====================================================================
@@ -621,7 +719,7 @@ end tell'''
 # TOOL 7: reply_email
 # =====================================================================
 
-@mcp.tool()
+@_outbound_tool()
 async def reply_email(
     entry_id: str,
     body: str,
@@ -657,6 +755,55 @@ end tell'''
         return f"Reply sent to '{subject}' (reply_all={reply_all})"
     except Exception as e:
         return f"Error replying to email: {e}"
+
+
+# =====================================================================
+# TOOL 7b: reply_draft  (always available)
+# =====================================================================
+
+@mcp.tool()
+async def reply_draft(
+    entry_id: str,
+    body: str,
+    reply_all: bool = False,
+) -> str:
+    """Compose a reply to an email and save it to Drafts without sending it.
+
+    Same as reply_email — the quoted thread is preserved — but the reply is
+    left in the user's Drafts folder for review instead of being sent.
+
+    Prefer this over reply_email whenever the user has not explicitly asked
+    for the reply to go out immediately.
+
+    Args:
+        entry_id: The numeric ID of the email to reply to.
+        body: The reply message text. Prepended above the original message
+            in the email thread.
+        reply_all: If true, address the reply to all recipients (sender +
+            all CC/To). If false (default), address only the sender.
+
+    Returns:
+        Confirmation that the reply was saved to Drafts, or an error.
+    """
+    reply_cmd = "reply all to" if reply_all else "reply to"
+    # Same as reply_email without the trailing `send`: the reply Outlook
+    # created stays in Drafts.
+    script = f'''tell application "Microsoft Outlook"
+    set m to message id {entry_id}
+    set msubject to subject of m
+    set replyMsg to {reply_cmd} m
+    set content of replyMsg to "{escape(body)}" & return & return & content of replyMsg
+    return msubject
+end tell'''
+
+    try:
+        subject = await bridge.run(script)
+        return (
+            f"Reply draft created for '{subject}' (reply_all={reply_all}); "
+            "saved to Drafts, not sent"
+        )
+    except Exception as e:
+        return f"Error creating reply draft: {e}"
 
 
 # =====================================================================

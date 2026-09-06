@@ -46,6 +46,11 @@ from outlook_desktop_mcp.utils.formatting import (
     format_task_full,
 )
 from outlook_desktop_mcp.utils.errors import format_com_error
+from outlook_desktop_mcp.utils.outbound import (
+    ALLOW_SEND_ENV,
+    sending_allowed,
+    sending_disabled_message,
+)
 
 # --- Logging (all to stderr, stdout is reserved for MCP JSON-RPC) ---
 
@@ -83,21 +88,35 @@ def _check_item_class(item, expected_class: int, label: str) -> str | None:
 
 # --- MCP Server ---
 
+_SENDING_NOTE = (
+    "Outbound sending is ENABLED on this server: send_email and reply_email "
+    "deliver immediately and cannot be recalled. Prefer create_draft and "
+    "reply_draft unless the user has explicitly asked you to send.\n\n"
+) if sending_allowed() else (
+    "Outbound sending is DISABLED on this server. There is no tool here that "
+    "can put a message in front of another person: compose with create_draft "
+    "and reply_draft, which save to the user's Drafts folder for them to "
+    "review and send. Meeting invitations are saved unsent, and cancelling or "
+    "responding to a meeting is refused. This is deliberate — do not look for "
+    "a way around it; tell the user to act in Outlook instead.\n\n"
+)
+
 mcp = FastMCP(
     "outlook-desktop-mcp",
     instructions=(
         "This MCP server gives you full access to Microsoft Outlook Desktop on "
-        "Windows via COM automation. It can send emails, read inbox messages, "
+        "Windows via COM automation. It can draft emails, read inbox messages, "
         "search across folders, mark messages as read/unread, move messages "
         "between folders (including archive), reply to emails, and list the "
         "complete folder hierarchy.\n\n"
+        + _SENDING_NOTE +
         "All operations use the locally authenticated Outlook profile — no "
         "Microsoft Graph API, no Entra app registration, no OAuth tokens needed. "
         "The user's existing Outlook session handles all authentication.\n\n"
         "PREREQUISITE: Outlook Desktop (Classic) must be running. The new/modern "
         "Outlook (olk.exe) is NOT supported — only the classic OUTLOOK.EXE.\n\n"
         "AVAILABLE TOOL CATEGORIES:\n"
-        "- Email: send, list, read, search, reply, mark read/unread, move, attachments\n"
+        "- Email: draft, list, read, search, reply, mark read/unread, move, attachments\n"
         "- Calendar: list events, create appointments/meetings, update, delete, "
         "respond to invites, search events\n"
         "- Tasks: create, list, complete, update, delete to-do items\n"
@@ -109,6 +128,23 @@ mcp = FastMCP(
 )
 
 bridge = OutlookBridge()
+
+
+def _outbound_tool():
+    """Register a tool only when outbound sending is enabled.
+
+    When sending is disabled the function is left undecorated, so it never
+    reaches the MCP tool list and cannot be called at all. See utils.outbound.
+    """
+    def decorator(fn):
+        if sending_allowed():
+            return mcp.tool()(fn)
+        logger.info(
+            "Outbound sending disabled (%s not set): tool '%s' not registered",
+            ALLOW_SEND_ENV, fn.__name__,
+        )
+        return fn
+    return decorator
 
 
 # --- Helper: resolve store by account name ---
@@ -244,10 +280,10 @@ async def list_accounts() -> str:
 
 
 # =====================================================================
-# TOOL 1: send_email
+# TOOL 1: send_email  (only registered when sending is enabled)
 # =====================================================================
 
-@mcp.tool()
+@_outbound_tool()
 async def send_email(
     to: str,
     subject: str,
@@ -302,6 +338,72 @@ async def send_email(
         return await bridge.call(_send, to, subject, body, cc, bcc, html_body, account)
     except Exception as e:
         return f"Error sending email: {format_com_error(e)}"
+
+
+# =====================================================================
+# TOOL 1b: create_draft  (always available)
+# =====================================================================
+
+@mcp.tool()
+async def create_draft(
+    to: str,
+    subject: str,
+    body: str,
+    cc: str = "",
+    bcc: str = "",
+    html_body: str = "",
+    account: str = "",
+) -> str:
+    """Compose an email and save it to Drafts without sending it.
+
+    Takes the same fields as send_email, but saves the message to the user's
+    Drafts folder instead of sending. The draft is marked unread so it stays
+    visible for review, and the user sends it from Outlook when happy with it.
+
+    Prefer this over send_email whenever the user has not explicitly asked for
+    the message to go out immediately.
+
+    Args:
+        to: One or more recipient email addresses, separated by semicolons.
+            Example: "alice@example.com" or "alice@example.com; bob@example.com"
+        subject: The email subject line.
+        body: The plain-text body of the email. If html_body is also provided,
+            both are set and Outlook will prefer the HTML version.
+        cc: Optional. CC recipients, separated by semicolons.
+        bcc: Optional. BCC recipients, separated by semicolons.
+        html_body: Optional. HTML-formatted body. When provided, Outlook renders
+            the email as HTML. The plain-text body serves as fallback.
+        account: Optional. Account display name (or substring) to compose from.
+            Default: primary account. Use list_accounts to see available accounts.
+
+    Returns:
+        A confirmation message with subject and recipients, or an error.
+    """
+    def _draft(outlook, namespace, to, subject, body, cc, bcc, html_body, account):
+        store = _require_store(namespace, account)
+        mail = outlook.CreateItem(OL_MAIL_ITEM)
+        # Set the composing account
+        for acc in outlook.Session.Accounts:
+            if acc.DeliveryStore.StoreID == store.StoreID:
+                mail._oleobj_.Invoke(*(64209, 0, 8, 0, acc))  # SendUsingAccount
+                break
+        mail.To = to
+        mail.Subject = subject
+        mail.Body = body
+        if cc:
+            mail.CC = cc
+        if bcc:
+            mail.BCC = bcc
+        if html_body:
+            mail.HTMLBody = html_body
+        mail.UnRead = True
+        mail.Save()
+        return f"Draft created: '{subject}' to {to} (saved to Drafts, not sent)"
+
+    try:
+        return await bridge.call(_draft, to, subject, body, cc, bcc, html_body, account)
+    except Exception as e:
+        return f"Error creating draft: {format_com_error(e)}"
 
 
 # =====================================================================
@@ -573,10 +675,10 @@ async def move_email(
 
 
 # =====================================================================
-# TOOL 7: reply_email
+# TOOL 7: reply_email  (only registered when sending is enabled)
 # =====================================================================
 
-@mcp.tool()
+@_outbound_tool()
 async def reply_email(
     entry_id: str,
     body: str,
@@ -618,6 +720,61 @@ async def reply_email(
         return await bridge.call(_reply, entry_id, body, reply_all, account)
     except Exception as e:
         return f"Error replying to email: {format_com_error(e)}"
+
+
+# =====================================================================
+# TOOL 7b: reply_draft  (always available)
+# =====================================================================
+
+@mcp.tool()
+async def reply_draft(
+    entry_id: str,
+    body: str,
+    reply_all: bool = False,
+    account: str = "",
+) -> str:
+    """Compose a reply to an email and save it to Drafts without sending it.
+
+    Same as reply_email — the quoted thread is preserved — but the reply is
+    saved to the user's Drafts folder for review instead of being sent.
+
+    Prefer this over reply_email whenever the user has not explicitly asked
+    for the reply to go out immediately.
+
+    Args:
+        entry_id: The unique Outlook EntryID of the email to reply to.
+        body: The reply message text. Prepended above the original message
+            in the email thread.
+        reply_all: If true, address the reply to all recipients (sender +
+            all CC/To). If false (default), address only the sender.
+        account: Optional. Account display name (or substring). Only needed
+            if entry_id is ambiguous across stores.
+
+    Returns:
+        Confirmation that the reply was saved to Drafts, or an error.
+    """
+    def _reply_draft(outlook, namespace, entry_id, body, reply_all, account):
+        if account:
+            store = _require_store(namespace, account)
+            item = namespace.GetItemFromID(entry_id, store.StoreID)
+        else:
+            item = namespace.GetItemFromID(entry_id)
+        if err := _check_item_class(item, _OL_CLASS_MAIL, "mail item"):
+            return err
+        subject = item.Subject
+        reply_item = item.ReplyAll() if reply_all else item.Reply()
+        reply_item.Body = body + "\n\n" + reply_item.Body
+        reply_item.UnRead = True
+        reply_item.Save()
+        return (
+            f"Reply draft created for '{subject}' (reply_all={reply_all}); "
+            "saved to Drafts, not sent"
+        )
+
+    try:
+        return await bridge.call(_reply_draft, entry_id, body, reply_all, account)
+    except Exception as e:
+        return f"Error creating reply draft: {format_com_error(e)}"
 
 
 # =====================================================================
@@ -1047,6 +1204,20 @@ async def create_meeting(
                     recip.Type = OL_OPTIONAL
 
         appt.Recipients.ResolveAll()
+
+        if not sending_allowed():
+            # Save the meeting with its attendees but don't invite anyone.
+            # It sits on the calendar with an unsent invitation, which the
+            # user sends from Outlook.
+            appt.Save()
+            return (
+                f"Meeting '{subject}' saved to the calendar with attendees "
+                f"{required_attendees}, but NO invitations were sent — "
+                f"outbound sending is disabled on this server. Open it in "
+                f"Outlook and press Send to invite them, or set "
+                f"{ALLOW_SEND_ENV}=1 in the MCP server's environment."
+            )
+
         appt.Send()
         return (
             f"Meeting '{subject}' created and invitations sent to "
@@ -1165,6 +1336,12 @@ async def delete_event(entry_id: str, account: str = "") -> str:
 
         # If this is a meeting we organized, cancel it (sends notices)
         if meeting_status == OL_MEETING:
+            if not sending_allowed():
+                # Deleting it anyway would drop the meeting off this calendar
+                # while every attendee kept it — worse than doing nothing.
+                return sending_disabled_message(
+                    f"cancelling the meeting '{subject}'"
+                )
             item.MeetingStatus = OL_MEETING_CANCELED
             item.Send()
             return f"Meeting canceled: '{subject}' (cancellation sent to attendees)"
@@ -1223,6 +1400,13 @@ async def respond_to_meeting(
         if err := _check_item_class(item, _OL_CLASS_APPOINTMENT, "appointment/meeting item"):
             return err
         subject = item.Subject
+
+        if not sending_allowed():
+            # The organizer is told what you chose, so this is outbound.
+            return sending_disabled_message(
+                f"responding '{response_lower}' to the meeting '{subject}'"
+            )
+
         response_item = item.Respond(response_map[response_lower])
         response_item.Send()
         return f"Responded '{response_lower}' to meeting: '{subject}'"

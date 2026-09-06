@@ -113,15 +113,61 @@ Both permissions are one-time setup — macOS remembers them for future sessions
 
 | Tool | Windows | macOS | Description |
 |------|:-------:|:-----:|-------------|
-| `send_email` | yes | yes | Send an email with To/CC/BCC, plain text or HTML body |
+| `create_draft` | yes | yes | Compose an email to Drafts with To/CC/BCC, plain text or HTML body |
+| `reply_draft` | yes | yes | Compose a reply or reply-all to Drafts, preserving the thread |
+| `send_email` † | yes | yes | Send an email with To/CC/BCC, plain text or HTML body |
 | `list_emails` | yes | yes | List recent emails from any folder, with optional unread filter |
 | `read_email` | yes | yes | Read full email content by entry ID or subject search |
 | `search_emails` | yes | yes | Full-text search across email subjects and bodies |
-| `reply_email` | yes | yes | Reply or reply-all, preserving the conversation thread |
+| `reply_email` † | yes | yes | Reply or reply-all, preserving the conversation thread |
 | `mark_as_read` | yes | yes | Mark a specific email as read |
 | `mark_as_unread` | yes | yes | Mark a specific email as unread |
 | `move_email` | yes | yes | Move an email to Archive, Trash, or any folder |
 | `list_folders` | yes | yes | Browse the folder hierarchy with item counts |
+
+† Not registered unless outbound sending is enabled — see below.
+
+### Sending is opt-in
+
+Most of what this server does is recoverable. Sending is not: once a message
+leaves the mailbox it cannot be recalled, and the mistake is in front of
+somebody else. Since the client driving these tools is usually an LLM agent —
+one that routinely reads untrusted text, such as the body of an email — every
+outbound action is disabled by default:
+
+| Tool | Default (sending off) | With sending on |
+|------|----------------------|-----------------|
+| `send_email`, `reply_email` | **not registered at all** | available |
+| `create_draft`, `reply_draft` | available | available |
+| `create_meeting` | meeting saved, invitations **not** sent | invitations sent |
+| `delete_event` on a meeting you organized | refused (attendees would keep it) | cancellation sent |
+| `respond_to_meeting` | refused (organizer is notified) | response sent |
+
+Leaving the send tools unregistered rather than having them refuse at call
+time is the point. A tool that refuses is still advertised in the tool list,
+and an agent that has been talked into sending — by a crafted email body it
+just read, say — will still reach for it. A tool that was never registered
+cannot be called and is not in the model's context to be argued about.
+
+Agents keep the useful part of the workflow: they draft, and the draft sits in
+Outlook where you read it and press Send.
+
+To enable sending, set `OUTLOOK_MCP_ALLOW_SEND` in the server's environment:
+
+```json
+{
+  "mcpServers": {
+    "outlook-desktop": {
+      "command": "outlook-desktop-mcp",
+      "env": { "OUTLOOK_MCP_ALLOW_SEND": "1" }
+    }
+  }
+}
+```
+
+Accepted true values are `1`, `true`, `yes`, `on` (case-insensitive). The
+server logs which tools it withheld at startup, and tells the connected model
+in its instructions which mode it is in.
 
 ### Calendar
 
