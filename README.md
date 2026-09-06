@@ -127,6 +127,7 @@ Both permissions are one-time setup — macOS remembers them for future sessions
 
 | Tool | Windows | macOS | Description |
 |------|:-------:|:-----:|-------------|
+| `list_calendars` | yes | — | List the default calendar and any secondary calendars |
 | `list_events` | yes | yes | List upcoming events within a date range |
 | `get_event` | yes | yes | Read full event details by entry ID |
 | `create_event` | yes | yes | Create a personal calendar appointment |
@@ -135,6 +136,32 @@ Both permissions are one-time setup — macOS remembers them for future sessions
 | `delete_event` | yes | yes | Delete an appointment or cancel a meeting |
 | `respond_to_meeting` | yes | — | Accept, decline, or tentatively accept a meeting invite |
 | `search_events` | yes | yes | Search calendar events by keyword within a date range |
+
+#### Secondary calendars (Windows)
+
+Outlook profiles often carry more than one calendar — a personal calendar
+alongside the work one, a shared calendar, a subscribed feed. By default
+`list_events` and `search_events` read only the account's main calendar, so
+those events are invisible.
+
+Use `list_calendars` to discover the names, then pass one as the `calendar`
+argument:
+
+```
+list_calendars()
+  -> [{"name": "Calendar", "path": "Calendar", "is_default": true, ...},
+      {"name": "Personal", "path": "Calendar/Personal", "is_default": false, ...}]
+
+list_events(calendar="Personal")
+search_events(query="dentist", calendar="Calendar/Personal")
+```
+
+The name is case-insensitive and accepts either the bare name or the full
+path. Omitting `calendar` keeps the previous behaviour (the main calendar).
+A name that doesn't resolve, or one that points at a non-calendar folder such
+as `Inbox`, is rejected with an error naming `list_calendars` rather than
+silently returning nothing. `calendar` composes with `account`, so a secondary
+calendar in a non-default account is reachable with both arguments.
 
 ### Tasks
 

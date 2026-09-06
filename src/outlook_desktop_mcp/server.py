@@ -98,8 +98,11 @@ mcp = FastMCP(
         "Outlook (olk.exe) is NOT supported — only the classic OUTLOOK.EXE.\n\n"
         "AVAILABLE TOOL CATEGORIES:\n"
         "- Email: send, list, read, search, reply, mark read/unread, move, attachments\n"
-        "- Calendar: list events, create appointments/meetings, update, delete, "
-        "respond to invites, search events\n"
+        "- Calendar: list calendars, list events, create appointments/meetings, "
+        "update, delete, respond to invites, search events. Secondary calendars "
+        "(e.g. a personal one alongside the work calendar) are supported — "
+        "list_calendars shows the names, and list_events/search_events take a "
+        "`calendar` argument, defaulting to the main calendar\n"
         "- Tasks: create, list, complete, update, delete to-do items\n"
         "- Categories: list and set color categories on any item\n"
         "- Rules: list and manage mail rules\n"
@@ -208,6 +211,68 @@ def _resolve_folder(namespace, folder_name: str, store=None):
 
     # Recursive fallback: search entire folder tree
     return _walk_folders(root, folder_lower)
+
+
+# --- Helper: resolve calendar by name ---
+
+def _find_subfolder(parent, name: str):
+    """Find a direct subfolder of parent by case-insensitive name."""
+    name_lower = name.lower()
+    for i in range(parent.Folders.Count):
+        try:
+            f = parent.Folders.Item(i + 1)
+            if f.Name.lower() == name_lower:
+                return f
+        except Exception:
+            continue
+    return None
+
+
+def _resolve_calendar(namespace, calendar_name: str = "", store=None):
+    """Resolve a calendar name to an Outlook MAPIFolder holding appointments.
+
+    An empty/blank name returns the store's default Calendar, so callers that
+    don't care about secondary calendars keep their current behaviour.
+
+    A name is resolved by trying, in order:
+    1. A direct subfolder of the default Calendar (e.g. "Personal").
+    2. The general folder resolver, which also accepts an explicit path
+       ("Calendar/Personal") or a top-level calendar folder in the store.
+
+    Raises ValueError if the name can't be resolved, or resolves to a folder
+    that doesn't hold appointments, so pointing at "Inbox" fails clearly
+    instead of returning nothing useful.
+    """
+    store = store or namespace.DefaultStore
+    default_calendar = store.GetDefaultFolder(OL_FOLDER_CALENDAR)
+
+    if not calendar_name or not calendar_name.strip():
+        return default_calendar
+
+    calendar_name = calendar_name.strip()
+
+    target = _find_subfolder(default_calendar, calendar_name)
+    if target is None:
+        target = _resolve_folder(namespace, calendar_name, store)
+
+    if target is None:
+        raise ValueError(
+            f"Calendar '{calendar_name}' not found. "
+            "Use list_calendars to see the available calendar names."
+        )
+
+    try:
+        item_type = target.DefaultItemType
+    except Exception:
+        item_type = None
+
+    if item_type is not None and item_type != OL_APPOINTMENT_ITEM:
+        raise ValueError(
+            f"Folder '{calendar_name}' is not a calendar folder. "
+            "Use list_calendars to see the available calendar names."
+        )
+
+    return target
 
 
 # =====================================================================
@@ -793,6 +858,79 @@ def _parse_date(date_str: str) -> datetime:
 
 
 # =====================================================================
+# TOOL: list_calendars
+# =====================================================================
+
+@mcp.tool()
+async def list_calendars(account: str = "") -> str:
+    """List the calendars available in Outlook.
+
+    Returns the default calendar plus any secondary calendars configured
+    under it (e.g. "Personal", a shared or subscribed calendar). Each entry
+    has name, path, item_count, and is_default.
+
+    Pass a name (or path) from these results as the `calendar` argument to
+    list_events or search_events to read that calendar instead of the
+    default one.
+
+    Args:
+        account: Optional. Account display name (or substring) to target.
+            Default: primary account. Use list_accounts to see available accounts.
+
+    Returns:
+        JSON array of calendar objects.
+    """
+    def _list(outlook, namespace, account):
+        store = _require_store(namespace, account)
+        default_calendar = store.GetDefaultFolder(OL_FOLDER_CALENDAR)
+
+        try:
+            default_count = default_calendar.Items.Count
+        except Exception:
+            default_count = None
+
+        results = [{
+            "name": default_calendar.Name,
+            "path": default_calendar.Name,
+            "item_count": default_count,
+            "is_default": True,
+        }]
+
+        def walk(folder, prefix):
+            for i in range(folder.Folders.Count):
+                try:
+                    child = folder.Folders.Item(i + 1)
+                except Exception:
+                    continue
+                try:
+                    if child.DefaultItemType != OL_APPOINTMENT_ITEM:
+                        continue
+                except Exception:
+                    continue
+                path = f"{prefix}/{child.Name}"
+                try:
+                    item_count = child.Items.Count
+                except Exception:
+                    item_count = None
+                results.append({
+                    "name": child.Name,
+                    "path": path,
+                    "item_count": item_count,
+                    "is_default": False,
+                })
+                walk(child, path)
+
+        walk(default_calendar, default_calendar.Name)
+
+        return json.dumps(results, indent=2, default=str)
+
+    try:
+        return await bridge.call(_list, account)
+    except Exception as e:
+        return f"Error listing calendars: {format_com_error(e)}"
+
+
+# =====================================================================
 # TOOL 10: list_events
 # =====================================================================
 
@@ -802,6 +940,7 @@ async def list_events(
     end_date: str = "",
     count: int = 20,
     account: str = "",
+    calendar: str = "",
 ) -> str:
     """List upcoming calendar events from Outlook.
 
@@ -820,15 +959,19 @@ async def list_events(
         count: Maximum number of events to return. Default 20.
         account: Optional. Account display name (or substring) to target.
             Default: primary account. Use list_accounts to see available accounts.
+        calendar: Optional. Name of a secondary calendar to read instead of
+            the default one (e.g. "Personal"), or an explicit path
+            ("Calendar/Personal"). Default: the account's main calendar.
+            Use list_calendars to see the available names.
 
     Returns:
         JSON array of event summary objects.
     """
-    def _list(outlook, namespace, start_date, end_date, count, account):
+    def _list(outlook, namespace, start_date, end_date, count, account, calendar):
         count = min(max(1, count), 200)
         store = _require_store(namespace, account)
-        calendar = store.GetDefaultFolder(OL_FOLDER_CALENDAR)
-        items = calendar.Items
+        target = _resolve_calendar(namespace, calendar, store)
+        items = target.Items
 
         # CRITICAL ORDER: Sort BEFORE IncludeRecurrences BEFORE Restrict
         items.Sort("[Start]")
@@ -857,7 +1000,7 @@ async def list_events(
         return json.dumps(results, indent=2, default=str)
 
     try:
-        return await bridge.call(_list, start_date, end_date, count, account)
+        return await bridge.call(_list, start_date, end_date, count, account, calendar)
     except Exception as e:
         return f"Error listing events: {format_com_error(e)}"
 
@@ -1244,6 +1387,7 @@ async def search_events(
     end_date: str = "",
     count: int = 10,
     account: str = "",
+    calendar: str = "",
 ) -> str:
     """Search for calendar events by keyword.
 
@@ -1259,15 +1403,19 @@ async def search_events(
         count: Maximum results to return. Default 10.
         account: Optional. Account display name (or substring) to target.
             Default: primary account. Use list_accounts to see available accounts.
+        calendar: Optional. Name of a secondary calendar to search instead of
+            the default one (e.g. "Personal"), or an explicit path
+            ("Calendar/Personal"). Default: the account's main calendar.
+            Use list_calendars to see the available names.
 
     Returns:
         JSON array of matching event summaries.
     """
-    def _search(outlook, namespace, query, start_date, end_date, count, account):
+    def _search(outlook, namespace, query, start_date, end_date, count, account, calendar):
         count = min(max(1, count), 200)
         store = _require_store(namespace, account)
-        calendar = store.GetDefaultFolder(OL_FOLDER_CALENDAR)
-        items = calendar.Items
+        target = _resolve_calendar(namespace, calendar, store)
+        items = target.Items
         items.Sort("[Start]")
         items.IncludeRecurrences = True
 
@@ -1294,7 +1442,9 @@ async def search_events(
         return json.dumps(results, indent=2, default=str)
 
     try:
-        return await bridge.call(_search, query, start_date, end_date, count, account)
+        return await bridge.call(
+            _search, query, start_date, end_date, count, account, calendar
+        )
     except Exception as e:
         return f"Error searching events: {format_com_error(e)}"
 
