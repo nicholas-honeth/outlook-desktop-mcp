@@ -44,6 +44,7 @@ from outlook_desktop_mcp.utils.formatting import (
     format_event_full,
     format_task_summary,
     format_task_full,
+    local_datetime_str,
 )
 from outlook_desktop_mcp.utils.errors import format_com_error
 from outlook_desktop_mcp.utils.outbound import (
@@ -1262,8 +1263,8 @@ async def create_event(
         return json.dumps({
             "status": "created",
             "subject": appt.Subject,
-            "start": str(appt.Start),
-            "end": str(appt.End),
+            "start": local_datetime_str(appt.Start),
+            "end": local_datetime_str(appt.End),
             "entry_id": appt.EntryID,
         }, indent=2, default=str)
 
@@ -1431,8 +1432,8 @@ async def update_event(
         return json.dumps({
             "status": "updated",
             "subject": item.Subject,
-            "start": str(item.Start),
-            "end": str(item.End),
+            "start": local_datetime_str(item.Start),
+            "end": local_datetime_str(item.End),
             "location": item.Location or "",
             "entry_id": item.EntryID,
         }, indent=2, default=str)
@@ -1760,7 +1761,7 @@ async def create_task(
             "status": "created",
             "subject": task.Subject,
             "entry_id": task.EntryID,
-            "due_date": str(task.DueDate) if due_date else None,
+            "due_date": local_datetime_str(task.DueDate) if due_date else None,
         }, indent=2, default=str)
 
     try:

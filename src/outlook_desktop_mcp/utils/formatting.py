@@ -22,6 +22,25 @@ def strip_html(html: str) -> str:
     return text
 
 
+def local_datetime_str(value, unset_sentinel: str | None = None) -> str | None:
+    """Render a COM datetime as local wall-clock time.
+
+    Outlook COM datetime properties are always naive local time, but pywin32's
+    pywintypes.datetime stamps them with a UTC tzinfo, so plain str()/isoformat()
+    silently appends a bogus "+00:00" and makes local time look like real UTC.
+    Strip that tzinfo before stringifying so callers don't double-convert it.
+    """
+    if value is None:
+        return None
+    if unset_sentinel is not None and str(value) == unset_sentinel:
+        return None
+    try:
+        value = value.replace(tzinfo=None)
+    except AttributeError:
+        pass
+    return str(value)
+
+
 def format_email_summary(item) -> dict:
     """Extract key fields from an Outlook MailItem into a dict."""
     return {
@@ -29,7 +48,7 @@ def format_email_summary(item) -> dict:
         "subject": item.Subject or "(no subject)",
         "sender": getattr(item, "SenderEmailAddress", "unknown"),
         "sender_name": getattr(item, "SenderName", "unknown"),
-        "received_time": str(item.ReceivedTime),
+        "received_time": local_datetime_str(item.ReceivedTime),
         "unread": bool(item.UnRead),
         "has_attachments": bool(item.Attachments.Count > 0),
         "attachment_count": item.Attachments.Count,
@@ -53,8 +72,8 @@ def format_event_summary(item) -> dict:
     return {
         "entry_id": item.EntryID,
         "subject": item.Subject or "(no subject)",
-        "start": str(item.Start),
-        "end": str(item.End),
+        "start": local_datetime_str(item.Start),
+        "end": local_datetime_str(item.End),
         "duration": item.Duration,
         "location": item.Location or "",
         "organizer": item.Organizer or "",
@@ -103,8 +122,8 @@ def format_task_summary(item) -> dict:
         "subject": item.Subject or "(no subject)",
         "status": TASK_STATUS_NAMES.get(item.Status, "unknown"),
         "percent_complete": item.PercentComplete,
-        "due_date": str(item.DueDate) if str(item.DueDate) != "01/01/4501" else None,
-        "start_date": str(item.StartDate) if str(item.StartDate) != "01/01/4501" else None,
+        "due_date": local_datetime_str(item.DueDate, unset_sentinel="01/01/4501"),
+        "start_date": local_datetime_str(item.StartDate, unset_sentinel="01/01/4501"),
         "importance": IMPORTANCE_NAMES.get(item.Importance, "normal"),
         "complete": bool(item.Complete),
         "categories": item.Categories or "",
@@ -118,6 +137,6 @@ def format_task_full(item, body_max_length: int = 5000) -> dict:
     result["body"] = truncate(item.Body or "", body_max_length)
     result["reminder_set"] = bool(item.ReminderSet)
     result["date_completed"] = (
-        str(item.DateCompleted) if item.Complete else None
+        local_datetime_str(item.DateCompleted) if item.Complete else None
     )
     return result
