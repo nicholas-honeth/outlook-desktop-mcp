@@ -179,7 +179,7 @@ in its instructions which mode it is in.
 | `get_event` | yes | yes | Read full event details by entry ID |
 | `create_event` | yes | yes | Create a personal calendar appointment; on Windows optionally `private` and with colour `categories` |
 | `create_meeting` | yes | yes | Create a meeting and send invitations to attendees |
-| `update_event` | yes | yes | Modify an existing event's subject, time, location, etc.; on Windows also `private`, `categories` and attachments |
+| `update_event` | yes | yes | Modify an existing event's subject, time, location, etc.; on Windows also `private`, `categories`, attachments, and adding/removing attendees (saved, never sent) |
 | `delete_event` | yes | yes | Delete an appointment or cancel a meeting |
 | `respond_to_meeting` | yes | — | Accept, decline, or tentatively accept a meeting invite |
 | `search_events` | yes | yes | Search calendar events by keyword within a date range |

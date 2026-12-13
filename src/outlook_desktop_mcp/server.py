@@ -27,6 +27,8 @@ from outlook_desktop_mcp.tools._folder_constants import (
     OL_FOLDER_TASKS,
     OL_MEETING,
     OL_MEETING_CANCELED,
+    OL_MEETING_RECEIVED,
+    OL_NON_MEETING,
     OL_RESPONSE_TENTATIVE,
     OL_RESPONSE_ACCEPTED,
     OL_RESPONSE_DECLINED,
@@ -371,6 +373,36 @@ def _apply_private_and_categories(namespace, item, private=None, categories=None
                             else OL_SENSITIVITY_NORMAL)
     if categories is not None:
         item.Categories = _resolve_categories(namespace, categories)
+
+
+OL_MEETING_RECEIVED_AND_CANCELED = 7
+_PID_LID_FINVITED = (
+    "http://schemas.microsoft.com/mapi/id/"
+    "{00062002-0000-0000-C000-000000000046}/8229000B"
+)
+
+
+def _invitations_sent(appt) -> bool:
+    """True once a meeting request has gone out for this appointment."""
+    try:
+        return bool(appt.PropertyAccessor.GetProperty(_PID_LID_FINVITED))
+    except Exception:
+        return True  # unknown: assume sent, the safe side
+
+
+def _split_addresses(value: str) -> list[str]:
+    return [a.strip() for a in re.split(r"[;,\n]", value or "") if a.strip()]
+
+
+def _recipient_matches(recip, spec: str) -> bool:
+    spec = spec.lower()
+    cands = {(recip.Name or "").lower(), (recip.Address or "").lower()}
+    try:
+        smtp = recip.AddressEntry.GetExchangeUser().PrimarySmtpAddress
+        cands.add((smtp or "").lower())
+    except Exception:
+        pass
+    return spec in cands
 
 
 def _has_category(item, wanted: str) -> bool:
@@ -1696,14 +1728,17 @@ async def create_meeting(
     attachments: list[str] | str | None = None,
     private: bool = False,
     categories: list[str] | str | None = None,
+    reminder_minutes: int = 15,
     account: str = "",
 ) -> str:
-    """Create a meeting and send invitations to attendees.
+    """Create a meeting with attendees on the user's calendar.
 
-    Creates a calendar meeting and immediately sends meeting requests to
-    all specified attendees. The meeting will appear on the organizer's
-    calendar and attendees will receive an invitation they can accept,
-    decline, or tentatively accept.
+    When outbound sending is disabled on this server (the default), the
+    meeting is saved on the calendar with its attendees but NO invitations
+    are sent: tell the user to open it in Outlook and press Send. Only when
+    sending is enabled (OUTLOOK_MCP_ALLOW_SEND=1) do invitations go out
+    immediately. To invite people to an existing event, use update_event
+    with add_required_attendees instead of creating a second event.
 
     Args:
         subject: The meeting title.
@@ -1723,15 +1758,17 @@ async def create_meeting(
         categories: Optional. Outlook colour categories for the meeting, e.g.
             "Teaching" or ["Lab", "Masters thesis"]. Must be existing
             category names (list_categories); matched case-insensitively.
+        reminder_minutes: Minutes before the start to remind you. Default
+            15; 0 turns the reminder off.
         account: Optional. Account display name (or substring) to send from.
             Default: primary account. Use list_accounts to see available accounts.
 
     Returns:
-        Confirmation that the meeting was created and invitations sent.
+        Confirmation with the entry_id, saying whether invitations were sent.
     """
     def _create(outlook, namespace, subject, start, end, required_attendees,
                 location, body, optional_attendees, attachments, private,
-                categories, account):
+                categories, reminder_minutes, account):
         if categories is not None:
             _resolve_categories(namespace, categories)  # validate first
         appt = outlook.CreateItem(OL_APPOINTMENT_ITEM)
@@ -1766,6 +1803,11 @@ async def create_meeting(
 
         appt.Recipients.ResolveAll()
         _apply_private_and_categories(namespace, appt, private or None, categories)
+        if reminder_minutes > 0:
+            appt.ReminderSet = True
+            appt.ReminderMinutesBeforeStart = reminder_minutes
+        else:
+            appt.ReminderSet = False
         added = add_files(appt, attachments)
         att_note = (
             f" Attached: {', '.join(a['filename'] for a in added)}." if added else ""
@@ -1794,7 +1836,8 @@ async def create_meeting(
     try:
         return await bridge.call(
             _create, subject, start, end, required_attendees, location, body,
-            optional_attendees, attachments, private, categories, account,
+            optional_attendees, attachments, private, categories,
+            reminder_minutes, account,
         )
     except Exception as e:
         return f"Error creating meeting: {format_com_error(e)}"
@@ -1816,13 +1859,18 @@ async def update_event(
     remove_attachments: list[str] | str | None = None,
     private: bool | None = None,
     categories: list[str] | str | None = None,
+    add_required_attendees: str = "",
+    add_optional_attendees: str = "",
+    remove_attendees: str = "",
     account: str = "",
 ) -> str:
-    """Update an existing calendar event.
+    """Update an existing calendar event: time, text, attachments, private
+    flag, categories and attendees. Only the fields you provide change.
 
-    Modifies properties of an appointment or meeting. Only the fields you
-    provide will be updated — omitted fields remain unchanged. For meetings
-    you organize, attendees will receive an update notification.
+    Adding attendees to a personal appointment turns it into a meeting.
+    Nothing is ever sent by this tool: changes are saved on your calendar,
+    and attendees learn of a new invitation or an update only when the user
+    opens the event in Outlook and presses Send / Send Update.
 
     Args:
         entry_id: The unique Outlook EntryID of the event to update.
@@ -1842,18 +1890,25 @@ async def update_event(
             current ones, e.g. "Teaching" or ["Lab", "Teaching"]; "" clears
             them. Existing category names only (list_categories). Omit to
             leave unchanged. For a recurring event this changes the series.
+        add_required_attendees: Optional. Email addresses to invite as
+            required attendees, separated by semicolons.
+        add_optional_attendees: Optional. Email addresses to invite as
+            optional attendees, separated by semicolons.
+        remove_attendees: Optional. Attendees to remove, by email address
+            or display name, separated by semicolons.
         account: Optional. Account display name (or substring). Only needed
             if entry_id is ambiguous across stores.
 
-    Note: for a meeting with attendees the change is saved on your calendar
-    only; attendees get it when you send the update from Outlook.
+    Attendees can only be changed on events you organize, not on meetings
+    you were invited to.
 
     Returns:
         Confirmation with updated event details, or an error.
     """
     def _update(outlook, namespace, entry_id, subject, start, end, location, body,
                 add_attachments, remove_attachments, private, categories,
-                account):
+                add_required_attendees, add_optional_attendees,
+                remove_attendees, account):
         if account:
             store = _require_store(namespace, account)
             item = namespace.GetItemFromID(entry_id, store.StoreID)
@@ -1872,6 +1927,36 @@ async def update_event(
         if body:
             item.Body = body
         _apply_private_and_categories(namespace, item, private, categories)
+        attendee_change = bool(add_required_attendees or add_optional_attendees
+                               or remove_attendees)
+        if attendee_change and item.MeetingStatus in (
+                OL_MEETING_RECEIVED, OL_MEETING_RECEIVED_AND_CANCELED):
+            return ("Error: this is a meeting you were invited to; only the "
+                    "organizer can change its attendees.")
+        removed_people = []
+        for spec in _split_addresses(remove_attendees):
+            for i in range(item.Recipients.Count, 0, -1):
+                if _recipient_matches(item.Recipients.Item(i), spec):
+                    removed_people.append(item.Recipients.Item(i).Name)
+                    item.Recipients.Remove(i)
+                    break
+            else:
+                current = [item.Recipients.Item(i).Name
+                           for i in range(1, item.Recipients.Count + 1)]
+                raise LookupError(
+                    f"No attendee matching '{spec}' "
+                    f"(attendees: {', '.join(current) or 'none'})")
+        added_people = []
+        for value, kind in ((add_required_attendees, OL_REQUIRED),
+                            (add_optional_attendees, OL_OPTIONAL)):
+            for addr in _split_addresses(value):
+                recip = item.Recipients.Add(addr)
+                recip.Type = kind
+                added_people.append(addr)
+        if added_people:
+            item.Recipients.ResolveAll()
+            if item.MeetingStatus == OL_NON_MEETING:
+                item.MeetingStatus = OL_MEETING
         removed = _remove_attachment_specs(item, remove_attachments)
         add_files(item, add_attachments)
         item.Save()
@@ -1884,14 +1969,25 @@ async def update_event(
             "entry_id": item.EntryID,
             "private": item.Sensitivity == OL_SENSITIVITY_PRIVATE,
             "categories": item.Categories or "",
+            "required_attendees": item.RequiredAttendees or "",
+            "optional_attendees": item.OptionalAttendees or "",
+            "attendees_added": added_people,
+            "attendees_removed": removed_people,
             "removed_attachments": removed,
             "attachments": list_attachment_infos(item),
+            "note": (
+                "Saved on your calendar only; nothing was sent. Attendees "
+                "get the invitation/update when you open the event in "
+                "Outlook and press Send."
+            ) if item.MeetingStatus == OL_MEETING else "",
         }, indent=2, default=str)
 
     try:
         return await bridge.call(
             _update, entry_id, subject, start, end, location, body,
-            add_attachments, remove_attachments, private, categories, account,
+            add_attachments, remove_attachments, private, categories,
+            add_required_attendees, add_optional_attendees, remove_attendees,
+            account,
         )
     except Exception as e:
         return f"Error updating event: {format_com_error(e)}"
@@ -1903,12 +1999,17 @@ async def update_event(
 
 @mcp.tool()
 async def delete_event(entry_id: str, account: str = "") -> str:
-    """Delete a calendar event or cancel a meeting.
+    """Delete a calendar event, or cancel a meeting you organize.
 
-    For personal appointments, the event is simply deleted. For meetings
-    you organized, this cancels the meeting and sends cancellation notices
-    to all attendees. For meetings you received, this declines and removes
-    the event from your calendar.
+    - Personal appointment: deleted.
+    - Meeting you organize whose invitation was never sent: deleted; nobody
+      is notified because nobody was invited yet.
+    - Meeting you organize whose invitation was sent: when outbound sending
+      is enabled, it is cancelled and attendees get a cancellation notice.
+      When sending is disabled (the default) this is refused — the user
+      must cancel it in Outlook so attendees are told.
+    - Meeting you were invited to: removed from your calendar only; no
+      response is sent to the organizer (use Outlook to decline).
 
     Args:
         entry_id: The unique Outlook EntryID of the event to delete/cancel.
@@ -1929,8 +2030,10 @@ async def delete_event(entry_id: str, account: str = "") -> str:
         subject = item.Subject
         meeting_status = item.MeetingStatus
 
-        # If this is a meeting we organized, cancel it (sends notices)
-        if meeting_status == OL_MEETING:
+        # If this is a meeting we organized and invited people to, cancel it
+        # (sends notices). An invitation that never went out notified nobody,
+        # so that meeting can simply be deleted.
+        if meeting_status == OL_MEETING and _invitations_sent(item):
             if not sending_allowed():
                 # Deleting it anyway would drop the meeting off this calendar
                 # while every attendee kept it — worse than doing nothing.
@@ -1943,6 +2046,9 @@ async def delete_event(entry_id: str, account: str = "") -> str:
 
         # Otherwise just delete
         item.Delete()
+        if meeting_status == OL_MEETING:
+            return (f"Event deleted: '{subject}' (its invitation had never "
+                    "been sent, so nobody was notified)")
         return f"Event deleted: '{subject}'"
 
     try:
@@ -1963,8 +2069,10 @@ async def respond_to_meeting(
 ) -> str:
     """Respond to a meeting invitation (accept, decline, or tentative).
 
-    Sends your response to the meeting organizer. The meeting will be
-    added to (or updated on) your calendar accordingly.
+    A response is sent to the organizer, so when outbound sending is
+    disabled on this server (the default) this is refused and the user
+    must respond in Outlook. When sending is enabled, the response is sent
+    and your calendar updated accordingly.
 
     Args:
         entry_id: The unique Outlook EntryID of the meeting to respond to.
