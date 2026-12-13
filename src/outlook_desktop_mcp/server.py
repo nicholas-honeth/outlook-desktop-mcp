@@ -98,9 +98,22 @@ _OL_CLASS_APPOINTMENT = 26
 _OL_CLASS_TASK = 48
 
 
-def _check_item_class(item, expected_class: int, label: str) -> str | None:
-    """Return an error string if item is the wrong type, else None."""
-    if item.Class != expected_class:
+# Inbox items that behave like messages: mail, post, delivery report,
+# meeting request/cancellation/responses (53-57), sharing invitation,
+# meeting forward notification.
+_MESSAGE_CLASSES = frozenset({43, 45, 46, 53, 54, 55, 56, 57, 104, 181})
+# Of those, the ones Outlook can reply to.
+_REPLYABLE_CLASSES = frozenset({43, 45, 53, 54, 55, 56, 57})
+
+
+def _check_item_class(item, expected_class, label: str) -> str | None:
+    """Return an error string if item is the wrong type, else None.
+
+    expected_class is one olObjectClass value or a set of them.
+    """
+    allowed = expected_class if isinstance(expected_class, (set, frozenset)) \
+        else {expected_class}
+    if item.Class not in allowed:
         return f"Error: Entry ID does not refer to a {label}."
     return None
 
@@ -153,6 +166,11 @@ mcp = FastMCP(
         "(e.g. a personal one alongside the work calendar) are supported — "
         "list_calendars shows the names, and list_events/search_events take a "
         "`calendar` argument, defaulting to the main calendar\n"
+        "- Private events and colour categories: create_event, "
+        "create_meeting, update_event and create_task take `private` "
+        "(others sharing the calendar see only 'busy') and `categories` "
+        "(existing names from list_categories, e.g. 'Teaching', 'Lab'); "
+        "list_events/search_events filter by `category`\n"
         "- Tasks: create, list, complete, update, delete to-do items\n"
         "- Categories: list and set color categories on any item\n"
         "- Rules: list and manage mail rules\n"
@@ -276,6 +294,90 @@ def _check_editable_attachment_target(item) -> str | None:
     if cls in (_OL_CLASS_APPOINTMENT, _OL_CLASS_TASK):
         return None
     return "Error: attachments can only be changed on drafts, events and tasks."
+
+
+# --- Helpers: private flag and categories ---
+
+OL_SENSITIVITY_NORMAL = 0
+OL_SENSITIVITY_PRIVATE = 2
+
+_CATEGORY_COLOR_NAMES = {
+    0: "none", 1: "red", 2: "orange", 3: "peach", 4: "yellow", 5: "green",
+    6: "teal", 7: "olive", 8: "blue", 9: "purple", 10: "maroon",
+    11: "steel", 12: "dark steel", 13: "gray", 14: "dark gray", 15: "black",
+    16: "dark red", 17: "dark orange", 18: "dark peach", 19: "dark yellow",
+    20: "dark green", 21: "dark teal", 22: "dark olive", 23: "dark blue",
+    24: "dark purple", 25: "dark maroon",
+}
+
+
+def _list_separator() -> str:
+    """Windows list separator: Outlook joins multiple categories with it."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Control Panel\International") as k:
+            sep = winreg.QueryValueEx(k, "sList")[0]
+            return sep or ","
+    except Exception:
+        return ","
+
+
+def _split_categories(value) -> list[str]:
+    if value is None:
+        return []
+    parts = value if isinstance(value, (list, tuple)) else [value]
+    seps = {",", ";", _list_separator()}
+    pattern = "|".join(re.escape(x) for x in seps)
+    out = []
+    for part in parts:
+        for name in re.split(pattern, str(part)):
+            name = name.strip()
+            if name:
+                out.append(name)
+    return out
+
+
+def _resolve_categories(namespace, value) -> str:
+    """Validate category names against Outlook's list; return the string
+    to store (canonical names, joined with the list separator)."""
+    names = _split_categories(value)
+    if not names:
+        return ""
+    master = {}
+    for i in range(1, namespace.Categories.Count + 1):
+        cat = namespace.Categories.Item(i)
+        master[cat.Name.lower()] = cat.Name
+    unknown = [n for n in names if n.lower() not in master]
+    if unknown:
+        raise ValueError(
+            f"Unknown categor{'y' if len(unknown) == 1 else 'ies'}: "
+            f"{', '.join(unknown)}. Available: {', '.join(master.values())}. "
+            "Use one of these (list_categories shows their colours); new "
+            "categories are created in Outlook."
+        )
+    canonical = []
+    for n in names:
+        c = master[n.lower()]
+        if c not in canonical:
+            canonical.append(c)
+    return (_list_separator() + " ").join(canonical)
+
+
+def _apply_private_and_categories(namespace, item, private=None, categories=None):
+    """Set Sensitivity / Categories when given (None = leave unchanged)."""
+    if private is not None:
+        item.Sensitivity = (OL_SENSITIVITY_PRIVATE if private
+                            else OL_SENSITIVITY_NORMAL)
+    if categories is not None:
+        item.Categories = _resolve_categories(namespace, categories)
+
+
+def _has_category(item, wanted: str) -> bool:
+    if not wanted:
+        return True
+    have = {c.lower() for c in _split_categories(getattr(item, "Categories", "") or "")}
+    return any(w.lower() in have for w in _split_categories(wanted))
 
 
 # --- Helper: resolve store by account name ---
@@ -845,9 +947,16 @@ async def read_email(
         account: Optional. Account display name (or substring) to target.
             Default: primary account. Use list_accounts to see available accounts.
 
+    Also reads meeting requests, cancellations and responses that arrive in
+    the inbox: item_type says which ("email", "meeting_request",
+    "meeting_cancellation", "meeting_accepted", ...), and meeting items carry
+    a "meeting" block with start, end, location, organizer and your
+    response.
+
     Returns:
-        JSON object with full email details (entry_id, subject, sender,
-        sender_name, received_time, unread, to, cc, body, attachment info).
+        JSON object with full email details (entry_id, item_type, subject,
+        sender, sender_name, received_time, unread, to, cc, body,
+        attachments, and meeting info for meeting items).
     """
     def _read(outlook, namespace, entry_id, subject_search, folder, account):
         if entry_id:
@@ -905,7 +1014,7 @@ async def mark_as_read(entry_id: str, account: str = "") -> str:
             item = namespace.GetItemFromID(entry_id, store.StoreID)
         else:
             item = namespace.GetItemFromID(entry_id)
-        if err := _check_item_class(item, _OL_CLASS_MAIL, "mail item"):
+        if err := _check_item_class(item, _MESSAGE_CLASSES, "message"):
             return err
         subject = item.Subject
         item.UnRead = False
@@ -944,7 +1053,7 @@ async def mark_as_unread(entry_id: str, account: str = "") -> str:
             item = namespace.GetItemFromID(entry_id, store.StoreID)
         else:
             item = namespace.GetItemFromID(entry_id)
-        if err := _check_item_class(item, _OL_CLASS_MAIL, "mail item"):
+        if err := _check_item_class(item, _MESSAGE_CLASSES, "message"):
             return err
         subject = item.Subject
         item.UnRead = True
@@ -986,7 +1095,7 @@ async def move_email(
     """
     def _move(outlook, namespace, entry_id, target_folder, account):
         item = namespace.GetItemFromID(entry_id)
-        if err := _check_item_class(item, _OL_CLASS_MAIL, "mail item"):
+        if err := _check_item_class(item, _MESSAGE_CLASSES, "message"):
             return err
         subject = item.Subject
 
@@ -1038,7 +1147,7 @@ async def reply_email(
             item = namespace.GetItemFromID(entry_id, store.StoreID)
         else:
             item = namespace.GetItemFromID(entry_id)
-        if err := _check_item_class(item, _OL_CLASS_MAIL, "mail item"):
+        if err := _check_item_class(item, _REPLYABLE_CLASSES, "email or meeting message"):
             return err
         subject = item.Subject
         reply_item = item.ReplyAll() if reply_all else item.Reply()
@@ -1093,7 +1202,7 @@ async def reply_draft(
     def _reply_draft(outlook, namespace, entry_id, body, reply_all, html_body,
                      attachments, account):
         item = _get_item(namespace, entry_id, account)
-        if err := _check_item_class(item, _OL_CLASS_MAIL, "mail item"):
+        if err := _check_item_class(item, _REPLYABLE_CLASSES, "email or meeting message"):
             return err
         reply_item = item.ReplyAll() if reply_all else item.Reply()
         insp = _compose_body(reply_item, body, html_body, signature=True)
@@ -1368,6 +1477,7 @@ async def list_events(
     count: int = 20,
     account: str = "",
     calendar: str = "",
+    category: str = "",
 ) -> str:
     """List upcoming calendar events from Outlook.
 
@@ -1390,11 +1500,15 @@ async def list_events(
             the default one (e.g. "Personal"), or an explicit path
             ("Calendar/Personal"). Default: the account's main calendar.
             Use list_calendars to see the available names.
+        category: Optional. Only events with this colour category (e.g.
+            "Teaching"); several may be given separated by commas (any
+            matches). count then applies to the matching events.
 
     Returns:
         JSON array of event summary objects.
     """
-    def _list(outlook, namespace, start_date, end_date, count, account, calendar):
+    def _list(outlook, namespace, start_date, end_date, count, account, calendar,
+              category):
         count = min(max(1, count), 200)
         store = _require_store(namespace, account)
         target = _resolve_calendar(namespace, calendar, store)
@@ -1414,20 +1528,21 @@ async def list_events(
         filtered = items.Restrict(restrict)
 
         results = []
-        n = 0
         for item in filtered:
-            n += 1
             try:
+                if not _has_category(item, category):
+                    continue
                 results.append(format_event_summary(item))
             except Exception:
                 continue
-            if n >= count:
+            if len(results) >= count:
                 break
 
         return json.dumps(results, indent=2, default=str)
 
     try:
-        return await bridge.call(_list, start_date, end_date, count, account, calendar)
+        return await bridge.call(_list, start_date, end_date, count, account,
+                                 calendar, category)
     except Exception as e:
         return f"Error listing events: {format_com_error(e)}"
 
@@ -1480,6 +1595,8 @@ async def create_event(
     all_day: bool = False,
     reminder_minutes: int = 15,
     attachments: list[str] | str | None = None,
+    private: bool = False,
+    categories: list[str] | str | None = None,
     account: str = "",
 ) -> str:
     """Create a personal calendar appointment (no attendees).
@@ -1504,6 +1621,11 @@ async def create_event(
         attachments: Optional. File paths to attach (list, or one string
             separated by semicolons; Windows paths or WSL paths such as
             /mnt/c/... or /home/...).
+        private: Mark the event private: people you share your calendar
+            with see only that you are busy, not the subject or details.
+        categories: Optional. Outlook colour categories for the event, e.g.
+            "Teaching" or ["Lab", "Masters thesis"]. Must be existing
+            category names (list_categories); matched case-insensitively.
         account: Optional. Account display name (or substring) to create
             the event in. Default: primary account.
 
@@ -1511,7 +1633,10 @@ async def create_event(
         Confirmation with event subject and entry_id, or an error.
     """
     def _create(outlook, namespace, subject, start, end, location, body,
-                all_day, reminder_minutes, attachments, account):
+                all_day, reminder_minutes, attachments, private, categories,
+                account):
+        if categories is not None:
+            _resolve_categories(namespace, categories)  # validate first
         appt = outlook.CreateItem(OL_APPOINTMENT_ITEM)
         # Move to correct store's calendar if account specified
         if account:
@@ -1532,6 +1657,7 @@ async def create_event(
             appt.ReminderMinutesBeforeStart = reminder_minutes
         else:
             appt.ReminderSet = False
+        _apply_private_and_categories(namespace, appt, private or None, categories)
         add_files(appt, attachments)
         appt.Save()
         return json.dumps({
@@ -1540,13 +1666,15 @@ async def create_event(
             "start": local_datetime_str(appt.Start),
             "end": local_datetime_str(appt.End),
             "entry_id": appt.EntryID,
+            "private": appt.Sensitivity == OL_SENSITIVITY_PRIVATE,
+            "categories": appt.Categories or "",
             "attachments": list_attachment_infos(appt),
         }, indent=2, default=str)
 
     try:
         return await bridge.call(
             _create, subject, start, end, location, body, all_day,
-            reminder_minutes, attachments, account,
+            reminder_minutes, attachments, private, categories, account,
         )
     except Exception as e:
         return f"Error creating event: {format_com_error(e)}"
@@ -1566,6 +1694,8 @@ async def create_meeting(
     body: str = "",
     optional_attendees: str = "",
     attachments: list[str] | str | None = None,
+    private: bool = False,
+    categories: list[str] | str | None = None,
     account: str = "",
 ) -> str:
     """Create a meeting and send invitations to attendees.
@@ -1588,6 +1718,11 @@ async def create_meeting(
         attachments: Optional. File paths to attach (list, or one string
             separated by semicolons; Windows paths or WSL paths such as
             /mnt/c/... or /home/...).
+        private: Mark the meeting private: people you share your calendar
+            with see only that you are busy, not the subject or details.
+        categories: Optional. Outlook colour categories for the meeting, e.g.
+            "Teaching" or ["Lab", "Masters thesis"]. Must be existing
+            category names (list_categories); matched case-insensitively.
         account: Optional. Account display name (or substring) to send from.
             Default: primary account. Use list_accounts to see available accounts.
 
@@ -1595,7 +1730,10 @@ async def create_meeting(
         Confirmation that the meeting was created and invitations sent.
     """
     def _create(outlook, namespace, subject, start, end, required_attendees,
-                location, body, optional_attendees, attachments, account):
+                location, body, optional_attendees, attachments, private,
+                categories, account):
+        if categories is not None:
+            _resolve_categories(namespace, categories)  # validate first
         appt = outlook.CreateItem(OL_APPOINTMENT_ITEM)
         # Set sending account
         if account:
@@ -1627,6 +1765,7 @@ async def create_meeting(
                     recip.Type = OL_OPTIONAL
 
         appt.Recipients.ResolveAll()
+        _apply_private_and_categories(namespace, appt, private or None, categories)
         added = add_files(appt, attachments)
         att_note = (
             f" Attached: {', '.join(a['filename'] for a in added)}." if added else ""
@@ -1655,7 +1794,7 @@ async def create_meeting(
     try:
         return await bridge.call(
             _create, subject, start, end, required_attendees, location, body,
-            optional_attendees, attachments, account,
+            optional_attendees, attachments, private, categories, account,
         )
     except Exception as e:
         return f"Error creating meeting: {format_com_error(e)}"
@@ -1675,6 +1814,8 @@ async def update_event(
     body: str = "",
     add_attachments: list[str] | str | None = None,
     remove_attachments: list[str] | str | None = None,
+    private: bool | None = None,
+    categories: list[str] | str | None = None,
     account: str = "",
 ) -> str:
     """Update an existing calendar event.
@@ -1694,6 +1835,13 @@ async def update_event(
             separated by semicolons; Windows or WSL paths).
         remove_attachments: Optional. Attachments to remove, by filename or
             by index from list_attachments.
+        private: Optional. true marks the event private (others sharing
+            your calendar see only "busy"); false makes it normal again.
+            Omit to leave unchanged.
+        categories: Optional. Colour categories to set, replacing the
+            current ones, e.g. "Teaching" or ["Lab", "Teaching"]; "" clears
+            them. Existing category names only (list_categories). Omit to
+            leave unchanged. For a recurring event this changes the series.
         account: Optional. Account display name (or substring). Only needed
             if entry_id is ambiguous across stores.
 
@@ -1704,7 +1852,8 @@ async def update_event(
         Confirmation with updated event details, or an error.
     """
     def _update(outlook, namespace, entry_id, subject, start, end, location, body,
-                add_attachments, remove_attachments, account):
+                add_attachments, remove_attachments, private, categories,
+                account):
         if account:
             store = _require_store(namespace, account)
             item = namespace.GetItemFromID(entry_id, store.StoreID)
@@ -1722,6 +1871,7 @@ async def update_event(
             item.Location = location
         if body:
             item.Body = body
+        _apply_private_and_categories(namespace, item, private, categories)
         removed = _remove_attachment_specs(item, remove_attachments)
         add_files(item, add_attachments)
         item.Save()
@@ -1732,6 +1882,8 @@ async def update_event(
             "end": local_datetime_str(item.End),
             "location": item.Location or "",
             "entry_id": item.EntryID,
+            "private": item.Sensitivity == OL_SENSITIVITY_PRIVATE,
+            "categories": item.Categories or "",
             "removed_attachments": removed,
             "attachments": list_attachment_infos(item),
         }, indent=2, default=str)
@@ -1739,7 +1891,7 @@ async def update_event(
     try:
         return await bridge.call(
             _update, entry_id, subject, start, end, location, body,
-            add_attachments, remove_attachments, account,
+            add_attachments, remove_attachments, private, categories, account,
         )
     except Exception as e:
         return f"Error updating event: {format_com_error(e)}"
@@ -1872,15 +2024,17 @@ async def search_events(
     count: int = 10,
     account: str = "",
     calendar: str = "",
+    category: str = "",
 ) -> str:
-    """Search for calendar events by keyword.
+    """Search for calendar events by keyword and/or colour category.
 
     Searches event subjects within a date range. Results are sorted by
     start time. Includes recurring event occurrences.
 
     Args:
         query: The search term (case-insensitive substring match on subject).
-            Examples: "standup", "review", "1:1".
+            Examples: "standup", "review", "1:1". "" matches every event
+            (useful with category).
         start_date: Start of search range in ISO 8601 format. Default: 30
             days ago.
         end_date: End of search range. Default: 30 days from now.
@@ -1890,12 +2044,15 @@ async def search_events(
         calendar: Optional. Name of a secondary calendar to search instead of
             the default one (e.g. "Personal"), or an explicit path
             ("Calendar/Personal"). Default: the account's main calendar.
+        category: Optional. Only events with this colour category (e.g.
+            "Lab"); several separated by commas (any matches).
             Use list_calendars to see the available names.
 
     Returns:
         JSON array of matching event summaries.
     """
-    def _search(outlook, namespace, query, start_date, end_date, count, account, calendar):
+    def _search(outlook, namespace, query, start_date, end_date, count, account,
+                calendar, category):
         count = min(max(1, count), 200)
         store = _require_store(namespace, account)
         target = _resolve_calendar(namespace, calendar, store)
@@ -1917,6 +2074,8 @@ async def search_events(
         for item in filtered:
             if query_lower in (item.Subject or "").lower():
                 try:
+                    if not _has_category(item, category):
+                        continue
                     results.append(format_event_summary(item))
                 except Exception:
                     continue
@@ -1927,7 +2086,8 @@ async def search_events(
 
     try:
         return await bridge.call(
-            _search, query, start_date, end_date, count, account, calendar
+            _search, query, start_date, end_date, count, account, calendar,
+            category,
         )
     except Exception as e:
         return f"Error searching events: {format_com_error(e)}"
@@ -2018,6 +2178,8 @@ async def create_task(
     importance: str = "normal",
     reminder_minutes: int = 0,
     attachments: list[str] | str | None = None,
+    private: bool = False,
+    categories: list[str] | str | None = None,
     account: str = "",
 ) -> str:
     """Create a new task in Outlook.
@@ -2032,6 +2194,10 @@ async def create_task(
         attachments: Optional. File paths to attach (list, or one string
             separated by semicolons; Windows paths or WSL paths such as
             /mnt/c/... or /home/...).
+        private: Mark the task private: hidden from people you share the task list with.
+        categories: Optional. Outlook colour categories for the task, e.g.
+            "Teaching" or ["Lab", "Masters thesis"]. Must be existing
+            category names (list_categories); matched case-insensitively.
         account: Optional. Account display name (or substring) to create
             the task in. Default: primary account.
 
@@ -2039,7 +2205,9 @@ async def create_task(
         Confirmation with task subject and entry_id.
     """
     def _create(outlook, namespace, subject, body, due_date, importance,
-                reminder_minutes, attachments, account):
+                reminder_minutes, attachments, private, categories, account):
+        if categories is not None:
+            _resolve_categories(namespace, categories)  # validate first
         task = outlook.CreateItem(OL_TASK_ITEM)
         # Move to correct store's tasks folder if account specified
         if account:
@@ -2059,6 +2227,7 @@ async def create_task(
             task.ReminderMinutesBeforeStart = reminder_minutes
         else:
             task.ReminderSet = False
+        _apply_private_and_categories(namespace, task, private or None, categories)
         add_files(task, attachments)
         task.Save()
         return json.dumps({
@@ -2072,7 +2241,7 @@ async def create_task(
     try:
         return await bridge.call(
             _create, subject, body, due_date, importance, reminder_minutes,
-            attachments, account,
+            attachments, private, categories, account,
         )
     except Exception as e:
         return f"Error creating task: {format_com_error(e)}"
@@ -2359,24 +2528,28 @@ async def remove_attachment(
 
 @mcp.tool()
 async def list_categories(account: str = "") -> str:
-    """List all available Outlook categories.
+    """List the Outlook colour categories (e.g. "Teaching", "Lab").
 
-    Returns the color categories configured in the user's Outlook profile.
-    These can be applied to emails, events, tasks, and other items.
+    These are the names accepted by `categories` on create_event,
+    create_meeting, update_event, create_task and set_category, and by the
+    `category` filter of list_events/search_events.
 
     Args:
-        account: Optional. Account display name (or substring) to target.
-            Default: primary account. Use list_accounts to see available accounts.
+        account: Optional. Accepted for consistency; categories are
+            profile-wide.
 
     Returns:
-        JSON array of category objects with name and color index.
+        JSON array of {name, color, color_index}.
     """
     def _list(outlook, namespace, account):
-        # Categories are profile-wide, not per-store, but we accept the param for consistency
         results = []
         for i in range(namespace.Categories.Count):
             cat = namespace.Categories.Item(i + 1)
-            results.append({"name": cat.Name, "color": cat.Color})
+            results.append({
+                "name": cat.Name,
+                "color": _CATEGORY_COLOR_NAMES.get(cat.Color, str(cat.Color)),
+                "color_index": cat.Color,
+            })
         return json.dumps(results, indent=2, default=str)
 
     try:
@@ -2388,40 +2561,57 @@ async def list_categories(account: str = "") -> str:
 @mcp.tool()
 async def set_category(
     entry_id: str,
-    categories: str,
+    categories: list[str] | str,
+    mode: str = "replace",
     account: str = "",
 ) -> str:
-    """Set categories on an email, event, or task.
-
-    Replaces any existing categories on the item. Use comma-separated
-    values for multiple categories.
+    """Set the colour categories of an email, event or task.
 
     Args:
-        entry_id: The EntryID of the item to categorize.
-        categories: Category name(s), comma-separated. Example:
-            "Important" or "Work, Follow-up". Use an empty string to
-            clear all categories.
+        entry_id: The EntryID of the item. For an occurrence of a recurring
+            event this is the series, so the whole series changes.
+        categories: Category name(s): "Teaching", "Lab, Teaching" or a list.
+            Existing categories only (list_categories), matched
+            case-insensitively. With mode "replace", "" clears all.
+        mode: "replace" (default) sets exactly these; "add" keeps the
+            current ones and adds these; "remove" removes these.
         account: Optional. Account display name (or substring). Only needed
             if entry_id is ambiguous across stores.
 
     Returns:
-        Confirmation with the item subject and applied categories.
+        Confirmation with the item subject and its categories afterwards.
     """
-    def _set(outlook, namespace, entry_id, categories, account):
-        if account:
-            store = _require_store(namespace, account)
-            item = namespace.GetItemFromID(entry_id, store.StoreID)
+    def _set(outlook, namespace, entry_id, categories, mode, account):
+        mode = (mode or "replace").lower().strip()
+        if mode not in ("replace", "add", "remove"):
+            return "Error: mode must be 'replace', 'add' or 'remove'."
+        item = _get_item(namespace, entry_id, account)
+        current = _split_categories(item.Categories or "")
+        given = _split_categories(categories)
+        if mode == "replace":
+            new = given
+        elif mode == "add":
+            new = current + [g for g in given
+                             if g.lower() not in {c.lower() for c in current}]
         else:
-            item = namespace.GetItemFromID(entry_id)
-        item.Categories = categories
+            drop = {g.lower() for g in given}
+            new = [c for c in current if c.lower() not in drop]
+        # validate only names being introduced; existing ones stay as-is
+        if mode != "remove":
+            _resolve_categories(namespace, given)
+        sep = _list_separator() + " "
+        if mode == "remove":
+            item.Categories = sep.join(new)
+        else:
+            item.Categories = _resolve_categories(namespace, new) if new else ""
         item.Save()
         return (
-            f"Categories set on '{item.Subject}': "
+            f"Categories on '{item.Subject}': "
             f"'{item.Categories or '(none)'}'"
         )
 
     try:
-        return await bridge.call(_set, entry_id, categories, account)
+        return await bridge.call(_set, entry_id, categories, mode, account)
     except Exception as e:
         return f"Error setting categories: {format_com_error(e)}"
 
