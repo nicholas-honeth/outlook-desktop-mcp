@@ -2202,6 +2202,180 @@ async def search_events(
 
 
 # =====================================================================
+# MEETING NOTIFICATION CHECK
+# =====================================================================
+
+_OL_FOLDER_SENT = 5
+_OL_FOLDER_DELETED = 3
+
+
+def _other_attendees(item, me: set[str]) -> list[str]:
+    """Attendee display names/addresses, excluding the user themself.
+
+    Matched on address only: a display name can be shared (e.g. the user's
+    own private address saved under their name is a real attendee)."""
+    out = []
+    try:
+        for i in range(1, item.Recipients.Count + 1):
+            r = item.Recipients.Item(i)
+            name, addr = (r.Name or ""), (r.Address or "")
+            if addr.lower() in me:
+                continue
+            out.append(name or addr)
+    except Exception:
+        pass
+    return out
+
+
+def _series_end(item):
+    """Last relevant time of an appointment (series end for recurring)."""
+    try:
+        if item.IsRecurring:
+            pat = item.GetRecurrencePattern()
+            if pat.NoEndDate:
+                return datetime(9999, 1, 1)
+            return pat.PatternEndDate.replace(tzinfo=None)
+    except Exception:
+        pass
+    return item.End.replace(tzinfo=None)
+
+
+_PID_LID_CLEAN_GLOBAL_OBJECT_ID = (
+    "http://schemas.microsoft.com/mapi/id/"
+    "{6ED8DA90-450B-101B-98DA-00AA003F1305}/00230102"
+)
+
+
+def _clean_global_id(item) -> str | None:
+    """Meeting identity shared by the calendar item and every request /
+    update / cancellation message for it (MeetingItems have no
+    GlobalAppointmentID, so that property cannot be used for matching)."""
+    try:
+        pa = item.PropertyAccessor
+        return pa.BinaryToString(pa.GetProperty(_PID_LID_CLEAN_GLOBAL_OBJECT_ID))
+    except Exception:
+        return None
+
+
+def _meeting_brief(item, attendees) -> dict:
+    return {
+        "subject": item.Subject or "(no subject)",
+        "start": local_datetime_str(item.Start),
+        "end": local_datetime_str(item.End),
+        "recurring": bool(item.IsRecurring),
+        "attendees": attendees,
+        "entry_id": item.EntryID,
+    }
+
+
+@mcp.tool()
+async def check_meeting_notifications(
+    days_ahead: int = 60,
+    account: str = "",
+) -> str:
+    """Find meetings whose attendees may not have been told something.
+
+    Read-only safety check, e.g. for a daily wrap-up:
+
+    - unsent_invitations: upcoming meetings you organize, with attendees,
+      whose invitation was never sent (saved by an agent while sending is
+      disabled, or never sent from Outlook). The attendees do not know
+      about them.
+    - deleted_without_cancellation: meetings you organized whose
+      invitation was sent, which are now in Deleted Items without having
+      been cancelled (no cancellation in Sent Items) and which have not
+      ended yet. The attendees still have them in their calendars.
+
+    Limitations: changes to an already-sent meeting whose update was not
+    sent (e.g. attendees added later) are not detected, and a cancellation
+    of one occurrence counts as cancelling a deleted series.
+
+    Args:
+        days_ahead: How far ahead to look for unsent invitations. Default
+            60 days. Meetings that have already ended are ignored.
+        account: Optional. Account display name (or substring).
+            Default: primary account.
+
+    Returns:
+        JSON with both lists (empty lists mean nothing to warn about).
+    """
+    def _check(outlook, namespace, days_ahead, account):
+        store = _require_store(namespace, account)
+        now = datetime.now()
+        horizon = now + timedelta(days=max(1, days_ahead))
+        me = set()
+        try:
+            cu = namespace.CurrentUser
+            me.add((cu.Address or "").lower())
+            try:
+                me.add(cu.AddressEntry.GetExchangeUser().PrimarySmtpAddress.lower())
+            except Exception:
+                pass
+        except Exception:
+            pass
+        me.discard("")
+
+        # 1. Upcoming organized meetings never sent
+        unsent = []
+        cal_items = store.GetDefaultFolder(OL_FOLDER_CALENDAR).Items.Restrict(
+            "[MeetingStatus] = 1")
+        for i in range(1, cal_items.Count + 1):
+            it = cal_items.Item(i)
+            try:
+                if _series_end(it) < now:
+                    continue
+                if not it.IsRecurring and it.Start.replace(tzinfo=None) > horizon:
+                    continue
+                attendees = _other_attendees(it, me)
+                if attendees and not _invitations_sent(it):
+                    unsent.append(_meeting_brief(it, attendees))
+            except Exception:
+                continue
+
+        # 2. Organized, invited meetings deleted without a cancellation
+        cancelled_ids = set()
+        sent = store.GetDefaultFolder(_OL_FOLDER_SENT).Items.Restrict(
+            "@SQL=\"http://schemas.microsoft.com/mapi/proptag/0x001A001F\" "
+            "LIKE 'IPM.Schedule.Meeting.Canceled%'")
+        for i in range(1, sent.Count + 1):
+            gid = _clean_global_id(sent.Item(i))
+            if gid:
+                cancelled_ids.add(gid)
+        deleted_problems = []
+        deleted = store.GetDefaultFolder(_OL_FOLDER_DELETED).Items.Restrict(
+            "@SQL=\"http://schemas.microsoft.com/mapi/proptag/0x001A001F\" "
+            "LIKE 'IPM.Appointment%'")
+        for i in range(1, deleted.Count + 1):
+            it = deleted.Item(i)
+            try:
+                if it.MeetingStatus != OL_MEETING:
+                    continue  # appointment, received, or already cancelled
+                if _series_end(it) < now:
+                    continue
+                if not _invitations_sent(it):
+                    continue  # nobody was invited
+                if _clean_global_id(it) in cancelled_ids:
+                    continue
+                attendees = _other_attendees(it, me)
+                if attendees:
+                    deleted_problems.append(_meeting_brief(it, attendees))
+            except Exception:
+                continue
+
+        key = lambda m: m["start"] or ""
+        return json.dumps({
+            "checked_at": now.strftime("%Y-%m-%d %H:%M"),
+            "unsent_invitations": sorted(unsent, key=key),
+            "deleted_without_cancellation": sorted(deleted_problems, key=key),
+        }, indent=2, default=str)
+
+    try:
+        return await bridge.call(_check, days_ahead, account)
+    except Exception as e:
+        return f"Error checking meeting notifications: {format_com_error(e)}"
+
+
+# =====================================================================
 # TASK TOOLS
 # =====================================================================
 
