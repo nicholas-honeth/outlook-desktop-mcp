@@ -159,6 +159,30 @@ async def run():
             else:
                 check("create_meeting returned entry_id", False, str(mt))
 
+            log("--- check_meeting_notifications ---")
+            mt = await call("create_meeting", subject=f"{TAG} notify", start=start,
+                            end=end, required_attendees=A1, reminder_minutes=0)
+            nid = str(mt).rsplit("entry_id: ", 1)[-1].strip()
+            created.append(nid)
+            cm = await call("check_meeting_notifications")
+            check("unsent invitation reported",
+                  isinstance(cm, dict) and any(m["entry_id"] == nid for m in cm["unsent_invitations"]),
+                  str(cm)[:300])
+            # Simulate "invitation was sent, then deleted without cancelling":
+            # mark it invited (test-only property write), then delete locally.
+            m = ns.GetItemFromID(nid)
+            m.PropertyAccessor.SetProperty(
+                "http://schemas.microsoft.com/mapi/id/{00062002-0000-0000-C000-000000000046}/8229000B", True)
+            m.Save()
+            m = ns.GetItemFromID(nid)
+            subj = m.Subject
+            m.Delete()
+            cm = await call("check_meeting_notifications")
+            check("deleted-without-cancellation reported",
+                  any(x["subject"] == subj for x in cm["deleted_without_cancellation"])
+                  and not any(x["subject"] == subj for x in cm["unsent_invitations"]),
+                  str(cm)[:300])
+
             log("--- received meeting is protected ---")
             cal = ns.GetDefaultFolder(9).Items.Restrict("[MeetingStatus] = 3")
             if cal.Count:
