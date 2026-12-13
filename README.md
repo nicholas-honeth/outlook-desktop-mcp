@@ -118,7 +118,7 @@ Both permissions are one-time setup — macOS remembers them for future sessions
 | `reply_draft` | yes | yes | Compose a reply or reply-all to Drafts, preserving the (HTML) thread; optional attachments |
 | `send_email` † | yes | yes | Send an email with To/CC/BCC, plain text or HTML body |
 | `list_emails` | yes | yes | List recent emails from any folder, with optional unread filter |
-| `read_email` | yes | yes | Read full email content by entry ID or subject search |
+| `read_email` | yes | yes | Read full email content by entry ID or subject search. On Windows also meeting requests, cancellations and responses (`item_type`, plus a `meeting` block with time, location, organizer and your response) |
 | `search_emails` | yes | yes | Full-text search across email subjects and bodies |
 | `reply_email` † | yes | yes | Reply or reply-all, preserving the conversation thread |
 | `mark_as_read` | yes | yes | Mark a specific email as read |
@@ -175,11 +175,11 @@ in its instructions which mode it is in.
 | Tool | Windows | macOS | Description |
 |------|:-------:|:-----:|-------------|
 | `list_calendars` | yes | — | List the default calendar and any secondary calendars |
-| `list_events` | yes | yes | List upcoming events within a date range |
+| `list_events` | yes | yes | List upcoming events within a date range; on Windows optionally only one colour `category` |
 | `get_event` | yes | yes | Read full event details by entry ID |
-| `create_event` | yes | yes | Create a personal calendar appointment |
+| `create_event` | yes | yes | Create a personal calendar appointment; on Windows optionally `private` and with colour `categories` |
 | `create_meeting` | yes | yes | Create a meeting and send invitations to attendees |
-| `update_event` | yes | yes | Modify an existing event's subject, time, location, etc. |
+| `update_event` | yes | yes | Modify an existing event's subject, time, location, etc.; on Windows also `private`, `categories` and attachments |
 | `delete_event` | yes | yes | Delete an appointment or cancel a meeting |
 | `respond_to_meeting` | yes | — | Accept, decline, or tentatively accept a meeting invite |
 | `search_events` | yes | yes | Search calendar events by keyword within a date range |
@@ -237,8 +237,8 @@ These tools rely on COM-specific APIs (MAPI property accessors, the Rules object
 
 | Tool | Windows | macOS | Description |
 |------|:-------:|:-----:|-------------|
-| `list_categories` | yes | — | List all available color categories in Outlook |
-| `set_category` | yes | — | Set or clear categories on any email, event, or task |
+| `list_categories` | yes | — | List the colour categories, with colour names |
+| `set_category` | yes | — | Replace, add or remove categories on any email, event or task (names checked against the category list) |
 | `list_rules` | yes | — | List all mail rules with enabled/disabled status |
 | `toggle_rule` | yes | — | Enable or disable a mail rule by name |
 | `get_out_of_office` | yes | — | Check whether Out of Office auto-reply is on or off |
