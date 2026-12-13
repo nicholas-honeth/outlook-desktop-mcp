@@ -113,8 +113,9 @@ Both permissions are one-time setup — macOS remembers them for future sessions
 
 | Tool | Windows | macOS | Description |
 |------|:-------:|:-----:|-------------|
-| `create_draft` | yes | yes | Compose an email to Drafts with To/CC/BCC, plain text or HTML body |
-| `reply_draft` | yes | yes | Compose a reply or reply-all to Drafts, preserving the thread |
+| `create_draft` | yes | yes | Compose an email to Drafts with To/CC/BCC, plain text or HTML body. On Windows the draft uses the user's new-mail font and default signature, takes file attachments, and returns its entry ID |
+| `update_draft` | yes | — | Edit a draft in place: recipients, subject, text (replace/append, signature and quoted thread kept), add/remove attachments |
+| `reply_draft` | yes | yes | Compose a reply or reply-all to Drafts, preserving the (HTML) thread; optional attachments |
 | `send_email` † | yes | yes | Send an email with To/CC/BCC, plain text or HTML body |
 | `list_emails` | yes | yes | List recent emails from any folder, with optional unread filter |
 | `read_email` | yes | yes | Read full email content by entry ID or subject search |
@@ -223,8 +224,12 @@ calendar in a non-default account is reachable with both arguments.
 
 | Tool | Windows | macOS | Description |
 |------|:-------:|:-----:|-------------|
-| `list_attachments` | yes | yes | List all attachments on an email or calendar event |
-| `save_attachment` | yes | yes | Download an attachment to a local directory |
+| `list_attachments` | yes | yes | List attachments on an email, event or task (recurrence-exception records hidden, inline images flagged) |
+| `save_attachment` | yes | yes | Save an attachment (by index or filename) to a local directory without overwriting |
+| `add_attachments` | yes | — | Attach files to a draft, event or task |
+| `remove_attachment` | yes | — | Remove attachments (by index or filename) from a draft, event or task |
+
+On Windows, file paths may be Windows paths or WSL paths (`/mnt/c/...`, `/home/...`), so an agent running in WSL can pass its own paths. `create_event`, `create_meeting`, `create_task` take `attachments`; `update_event` takes `add_attachments` / `remove_attachments`.
 
 ### Categories, Rules, Out of Office (Windows only)
 

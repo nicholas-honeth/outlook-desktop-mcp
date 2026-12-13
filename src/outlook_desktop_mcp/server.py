@@ -47,6 +47,24 @@ from outlook_desktop_mcp.utils.formatting import (
     local_datetime_str,
 )
 from outlook_desktop_mcp.utils.errors import format_com_error
+from outlook_desktop_mcp.utils.compose import (
+    append_user_content,
+    content_to_fragment,
+    insert_user_content,
+    remove_signature,
+    replace_user_content,
+    user_text_preview,
+)
+from outlook_desktop_mcp.utils.attachments import (
+    OL_BY_REFERENCE,
+    add_files,
+    find_attachment,
+    list_attachment_infos,
+    remove_attachments as _remove_attachment_specs,
+    resolve_windows_path,
+    to_wsl_path,
+    unique_path,
+)
 from outlook_desktop_mcp.utils.outbound import (
     ALLOW_SEND_ENV,
     sending_allowed,
@@ -118,6 +136,18 @@ mcp = FastMCP(
         "Outlook (olk.exe) is NOT supported — only the classic OUTLOOK.EXE.\n\n"
         "AVAILABLE TOOL CATEGORIES:\n"
         "- Email: draft, list, read, search, reply, mark read/unread, move, attachments\n"
+        "- Drafts: create_draft and reply_draft write the message in the user's "
+        "own compose font and add their default signature automatically — pass "
+        "plain `body` text (or simple `html_body`) WITHOUT a greeting-signature "
+        "block or font styling of your own. They return the draft's entry_id: "
+        "use update_draft with it to change recipients, subject or text, or to "
+        "add/remove attachments, instead of creating a second draft\n"
+        "- Attachments: create_draft, reply_draft, update_draft, create_event, "
+        "create_meeting, update_event and create_task take `attachments`, a "
+        "list of file paths (Windows paths, or WSL paths like /mnt/c/... or "
+        "/home/...). add_attachments / remove_attachment work on any draft, "
+        "event or task; list_attachments / save_attachment read them from "
+        "any item\n"
         "- Calendar: list calendars, list events, create appointments/meetings, "
         "update, delete, respond to invites, search events. Secondary calendars "
         "(e.g. a personal one alongside the work calendar) are supported — "
@@ -149,6 +179,103 @@ def _outbound_tool():
         )
         return fn
     return decorator
+
+
+# --- Helpers: items, accounts, composing ---
+
+OL_FORMAT_PLAIN = 1
+OL_FORMAT_HTML = 2
+OL_SAVE = 0
+
+
+def _get_item(namespace, entry_id: str, account: str = ""):
+    """GetItemFromID, scoped to an account's store when one is given."""
+    if account:
+        store = _require_store(namespace, account)
+        return namespace.GetItemFromID(entry_id, store.StoreID)
+    return namespace.GetItemFromID(entry_id)
+
+
+def _set_sending_account(outlook, item, store) -> None:
+    for acc in outlook.Session.Accounts:
+        if acc.DeliveryStore.StoreID == store.StoreID:
+            item._oleobj_.Invoke(*(64209, 0, 8, 0, acc))  # SendUsingAccount
+            return
+
+
+def _compose_body(mail, body: str = "", html_body: str = "",
+                  signature: bool = True):
+    """Fill a new or reply message the way Outlook would.
+
+    Opening the (hidden) inspector makes Outlook build the body from the
+    user's stationery: the "new mail"/"reply" font as the MsoNormal style,
+    the account's default signature, and for replies the quoted thread. The
+    caller's text goes in on top as MsoNormal paragraphs, so it renders in
+    the user's font. Returns the inspector so the caller can close it once
+    the item is saved.
+    """
+    insp = mail.GetInspector
+    if mail.BodyFormat != OL_FORMAT_HTML and not html_body:
+        # User composes in plain text: keep it plain.
+        # New message: Body holds only the signature. Reply: signature (if
+        # any) plus the quoted thread, which is always kept.
+        existing = (mail.Body or "") if signature else ""
+        joined = body
+        if existing.strip():
+            joined = body.rstrip() + "\r\n\r\n" + existing.lstrip("\r\n")
+        mail.Body = joined
+        return insp
+    if mail.BodyFormat != OL_FORMAT_HTML:
+        mail.BodyFormat = OL_FORMAT_HTML
+    html = mail.HTMLBody
+    if not signature:
+        html = remove_signature(html)
+    mail.HTMLBody = insert_user_content(html, content_to_fragment(body, html_body))
+    return insp
+
+
+def _close_inspector(insp) -> None:
+    try:
+        insp.Close(OL_SAVE)
+    except Exception:
+        pass
+
+
+def _draft_summary(mail, status: str, **extra) -> str:
+    try:
+        html = mail.HTMLBody if mail.BodyFormat == OL_FORMAT_HTML else ""
+    except Exception:
+        html = ""
+    preview = user_text_preview(html) if html else (mail.Body or "")[:400]
+    result = {
+        "status": status,
+        "entry_id": mail.EntryID,
+        "subject": mail.Subject or "",
+        "to": mail.To or "",
+        "cc": mail.CC or "",
+        "bcc": mail.BCC or "",
+        "body_format": "html" if html else "plain",
+        "signature_included": "_MailAutoSig" in html,
+        "attachments": list_attachment_infos(mail, include_inline=False),
+        "body_preview": preview,
+        "note": "Saved to Drafts, not sent. Use update_draft with this "
+                "entry_id to change it.",
+    }
+    result.update(extra)
+    return json.dumps(result, indent=2, default=str)
+
+
+def _check_editable_attachment_target(item) -> str | None:
+    """Only drafts, appointments/meetings and tasks may get attachments."""
+    cls = item.Class
+    if cls == _OL_CLASS_MAIL:
+        if item.Sent:
+            return ("Error: this is a sent or received email; attachments can "
+                    "only be changed on drafts.")
+        return None
+    if cls in (_OL_CLASS_APPOINTMENT, _OL_CLASS_TASK):
+        return None
+    return "Error: attachments can only be changed on drafts, events and tasks."
 
 
 # --- Helper: resolve store by account name ---
@@ -414,62 +541,199 @@ async def send_email(
 async def create_draft(
     to: str,
     subject: str,
-    body: str,
+    body: str = "",
     cc: str = "",
     bcc: str = "",
     html_body: str = "",
+    attachments: list[str] | str | None = None,
+    signature: bool = True,
     account: str = "",
 ) -> str:
-    """Compose an email and save it to Drafts without sending it.
+    """Compose a new email and save it to Drafts without sending it.
 
-    Takes the same fields as send_email, but saves the message to the user's
-    Drafts folder instead of sending. The draft is marked unread so it stays
-    visible for review, and the user sends it from Outlook when happy with it.
+    The draft is built the way Outlook builds a new message: in the user's
+    own "new mail" font and size, with their default signature for the
+    account added below the text. So write only the message itself — no
+    signature block, and no fonts/colours of your own unless asked for.
 
-    Prefer this over send_email whenever the user has not explicitly asked for
-    the message to go out immediately.
+    The result includes the draft's entry_id. To change the draft later
+    (text, recipients, subject, attachments) call update_draft with it —
+    do not create another draft.
 
     Args:
         to: One or more recipient email addresses, separated by semicolons.
             Example: "alice@example.com" or "alice@example.com; bob@example.com"
         subject: The email subject line.
-        body: The plain-text body of the email. If html_body is also provided,
-            both are set and Outlook will prefer the HTML version.
+        body: The message text as plain text. Each line becomes a paragraph;
+            leave an empty line between paragraphs. Ignored if html_body is
+            given.
         cc: Optional. CC recipients, separated by semicolons.
         bcc: Optional. BCC recipients, separated by semicolons.
-        html_body: Optional. HTML-formatted body. When provided, Outlook renders
-            the email as HTML. The plain-text body serves as fallback.
+        html_body: Optional. The message as an HTML fragment, for bold,
+            lists, links or tables (e.g. "<p>Hi Ana,</p><ul><li>one</li></ul>").
+            Untagged <p>/<li> get the user's compose font; no <html>/<head>
+            needed. Use instead of body, not in addition to it.
+        attachments: Optional. File paths to attach, as a list (or one string
+            separated by semicolons). Windows paths (C:\\Users\\...) or WSL
+            paths (/mnt/c/..., /home/...) both work.
+        signature: Add the user's default signature. Default true; set false
+            only when the user asks for no signature.
         account: Optional. Account display name (or substring) to compose from.
             Default: primary account. Use list_accounts to see available accounts.
 
     Returns:
-        A confirmation message with subject and recipients, or an error.
+        JSON with entry_id, recipients, attachments and a preview of the text.
     """
-    def _draft(outlook, namespace, to, subject, body, cc, bcc, html_body, account):
+    def _draft(outlook, namespace, to, subject, body, cc, bcc, html_body,
+               attachments, signature, account):
         store = _require_store(namespace, account)
         mail = outlook.CreateItem(OL_MAIL_ITEM)
-        # Set the composing account
-        for acc in outlook.Session.Accounts:
-            if acc.DeliveryStore.StoreID == store.StoreID:
-                mail._oleobj_.Invoke(*(64209, 0, 8, 0, acc))  # SendUsingAccount
-                break
+        # Account first: it decides which signature Outlook inserts.
+        _set_sending_account(outlook, mail, store)
         mail.To = to
         mail.Subject = subject
-        mail.Body = body
         if cc:
             mail.CC = cc
         if bcc:
             mail.BCC = bcc
-        if html_body:
-            mail.HTMLBody = html_body
+        insp = _compose_body(mail, body, html_body, signature)
+        add_files(mail, attachments)
         mail.UnRead = True
         mail.Save()
-        return f"Draft created: '{subject}' to {to} (saved to Drafts, not sent)"
+        result = _draft_summary(mail, "draft_created")
+        _close_inspector(insp)
+        return result
 
     try:
-        return await bridge.call(_draft, to, subject, body, cc, bcc, html_body, account)
+        return await bridge.call(_draft, to, subject, body, cc, bcc, html_body,
+                                 attachments, signature, account)
     except Exception as e:
         return f"Error creating draft: {format_com_error(e)}"
+
+
+@mcp.tool()
+async def update_draft(
+    entry_id: str,
+    to: str | None = None,
+    cc: str | None = None,
+    bcc: str | None = None,
+    subject: str | None = None,
+    body: str = "",
+    html_body: str = "",
+    body_mode: str = "replace",
+    add_attachments: list[str] | str | None = None,
+    remove_attachments: list[str] | str | None = None,
+    account: str = "",
+) -> str:
+    """Edit an unsent draft in place (one from create_draft, reply_draft, or
+    the Drafts folder). Only the fields you pass change.
+
+    The message text is edited without touching the signature or, for a
+    reply, the quoted thread below it, and new text uses the user's compose
+    font. Find a draft's entry_id in the create_draft/reply_draft result or
+    with list_emails(folder="drafts").
+
+    Args:
+        entry_id: EntryID of the draft.
+        to: Optional. New To recipients (semicolon separated); replaces the
+            current ones.
+        cc: Optional. New CC recipients; "" clears CC.
+        bcc: Optional. New BCC recipients; "" clears BCC.
+        subject: Optional. New subject.
+        body: Optional. New message text (plain text, a paragraph per line).
+        html_body: Optional. New message text as an HTML fragment (use
+            instead of body).
+        body_mode: How body/html_body is applied: "replace" (default)
+            replaces the text you wrote and keeps signature and quoted
+            thread; "append" adds it after the current text; "replace_all"
+            replaces the whole body including signature and thread.
+        add_attachments: Optional. File paths to attach (list, or one string
+            separated by semicolons; Windows or WSL paths).
+        remove_attachments: Optional. Attachments to remove, by filename or
+            by index from list_attachments (list or ';'-separated).
+        account: Optional. Account display name (or substring). Only needed
+            if entry_id is ambiguous across stores.
+
+    Returns:
+        JSON with the updated draft's fields, attachments and text preview.
+    """
+    def _update(outlook, namespace, entry_id, to, cc, bcc, subject, body,
+                html_body, body_mode, add_attachments, remove_attachments,
+                account):
+        mode = (body_mode or "replace").lower().strip()
+        if mode not in ("replace", "append", "replace_all"):
+            return "Error: body_mode must be 'replace', 'append' or 'replace_all'."
+        mail = _get_item(namespace, entry_id, account)
+        if err := _check_item_class(mail, _OL_CLASS_MAIL, "mail item"):
+            return err
+        if mail.Sent:
+            return ("Error: this email has been sent or received; only "
+                    "unsent drafts can be edited. Use reply_draft to answer it.")
+        changed = []
+        if to is not None:
+            mail.To = to
+            changed.append("to")
+        if cc is not None:
+            mail.CC = cc
+            changed.append("cc")
+        if bcc is not None:
+            mail.BCC = bcc
+            changed.append("bcc")
+        if subject is not None:
+            mail.Subject = subject
+            changed.append("subject")
+        insp = None
+        if body or html_body:
+            if mail.BodyFormat == OL_FORMAT_HTML or html_body:
+                # Have Outlook render the body as Word HTML (with the
+                # compose styles defined) before editing it.
+                insp = mail.GetInspector
+                if mail.BodyFormat != OL_FORMAT_HTML:
+                    mail.BodyFormat = OL_FORMAT_HTML
+                frag = content_to_fragment(body, html_body)
+                html = mail.HTMLBody
+                if mode == "replace":
+                    html = replace_user_content(html, frag)
+                elif mode == "append":
+                    html = append_user_content(html, frag)
+                else:
+                    html = remove_signature(html)
+                    m = re.search(r"<body\b[^>]*>", html, re.I)
+                    head = html[:m.end()] if m else ""
+                    html = head + "<div class=WordSection1>" + frag + \
+                        "</div></body></html>"
+                mail.HTMLBody = html
+            else:
+                text = mail.Body or ""
+                if mode == "append":
+                    mail.Body = text.rstrip() + "\r\n\r\n" + body
+                else:
+                    mail.Body = body
+            changed.append(f"body ({mode})")
+        removed = _remove_attachment_specs(mail, remove_attachments)
+        if removed:
+            changed.append("attachments removed")
+        added = add_files(mail, add_attachments)
+        if added:
+            changed.append("attachments added")
+        if not changed:
+            return "Nothing to update: pass at least one field to change."
+        mail.Save()
+        result = _draft_summary(
+            mail, "draft_updated", changed=changed,
+            removed_attachments=removed,
+        )
+        if insp is not None:
+            _close_inspector(insp)
+        return result
+
+    try:
+        return await bridge.call(
+            _update, entry_id, to, cc, bcc, subject, body, html_body,
+            body_mode, add_attachments, remove_attachments, account,
+        )
+    except Exception as e:
+        return f"Error updating draft: {format_com_error(e)}"
 
 
 # =====================================================================
@@ -778,7 +1042,7 @@ async def reply_email(
             return err
         subject = item.Subject
         reply_item = item.ReplyAll() if reply_all else item.Reply()
-        reply_item.Body = body + "\n\n" + reply_item.Body
+        _compose_body(reply_item, body, "", signature=True)
         reply_item.Send()
         return f"Reply sent to '{subject}' (reply_all={reply_all})"
 
@@ -795,50 +1059,55 @@ async def reply_email(
 @mcp.tool()
 async def reply_draft(
     entry_id: str,
-    body: str,
+    body: str = "",
     reply_all: bool = False,
+    html_body: str = "",
+    attachments: list[str] | str | None = None,
     account: str = "",
 ) -> str:
     """Compose a reply to an email and save it to Drafts without sending it.
 
-    Same as reply_email — the quoted thread is preserved — but the reply is
-    saved to the user's Drafts folder for review instead of being sent.
-
-    Prefer this over reply_email whenever the user has not explicitly asked
-    for the reply to go out immediately.
+    Built the way Outlook builds a reply: the text goes above the quoted
+    thread (whose formatting is kept), in the user's reply font, with their
+    reply signature if they have one configured. Write only the message
+    itself. The result has the draft's entry_id — use update_draft with it
+    for later changes.
 
     Args:
         entry_id: The unique Outlook EntryID of the email to reply to.
-        body: The reply message text. Prepended above the original message
-            in the email thread.
+        body: The reply text as plain text, a paragraph per line. Ignored if
+            html_body is given.
         reply_all: If true, address the reply to all recipients (sender +
             all CC/To). If false (default), address only the sender.
+        html_body: Optional. The reply as an HTML fragment (use instead of
+            body).
+        attachments: Optional. File paths to attach (list, or one string
+            separated by semicolons; Windows or WSL paths). Attachments of
+            the original email are not carried over to a reply.
         account: Optional. Account display name (or substring). Only needed
             if entry_id is ambiguous across stores.
 
     Returns:
-        Confirmation that the reply was saved to Drafts, or an error.
+        JSON with the reply draft's entry_id, recipients and a text preview.
     """
-    def _reply_draft(outlook, namespace, entry_id, body, reply_all, account):
-        if account:
-            store = _require_store(namespace, account)
-            item = namespace.GetItemFromID(entry_id, store.StoreID)
-        else:
-            item = namespace.GetItemFromID(entry_id)
+    def _reply_draft(outlook, namespace, entry_id, body, reply_all, html_body,
+                     attachments, account):
+        item = _get_item(namespace, entry_id, account)
         if err := _check_item_class(item, _OL_CLASS_MAIL, "mail item"):
             return err
-        subject = item.Subject
         reply_item = item.ReplyAll() if reply_all else item.Reply()
-        reply_item.Body = body + "\n\n" + reply_item.Body
+        insp = _compose_body(reply_item, body, html_body, signature=True)
+        add_files(reply_item, attachments)
         reply_item.UnRead = True
         reply_item.Save()
-        return (
-            f"Reply draft created for '{subject}' (reply_all={reply_all}); "
-            "saved to Drafts, not sent"
-        )
+        result = _draft_summary(reply_item, "reply_draft_created",
+                                reply_all=reply_all)
+        _close_inspector(insp)
+        return result
 
     try:
-        return await bridge.call(_reply_draft, entry_id, body, reply_all, account)
+        return await bridge.call(_reply_draft, entry_id, body, reply_all,
+                                 html_body, attachments, account)
     except Exception as e:
         return f"Error creating reply draft: {format_com_error(e)}"
 
@@ -1210,6 +1479,7 @@ async def create_event(
     body: str = "",
     all_day: bool = False,
     reminder_minutes: int = 15,
+    attachments: list[str] | str | None = None,
     account: str = "",
 ) -> str:
     """Create a personal calendar appointment (no attendees).
@@ -1231,6 +1501,9 @@ async def create_event(
         all_day: If true, creates an all-day event. Default false.
         reminder_minutes: Minutes before the event to show a reminder.
             Default 15. Set to 0 to disable reminder.
+        attachments: Optional. File paths to attach (list, or one string
+            separated by semicolons; Windows paths or WSL paths such as
+            /mnt/c/... or /home/...).
         account: Optional. Account display name (or substring) to create
             the event in. Default: primary account.
 
@@ -1238,7 +1511,7 @@ async def create_event(
         Confirmation with event subject and entry_id, or an error.
     """
     def _create(outlook, namespace, subject, start, end, location, body,
-                all_day, reminder_minutes, account):
+                all_day, reminder_minutes, attachments, account):
         appt = outlook.CreateItem(OL_APPOINTMENT_ITEM)
         # Move to correct store's calendar if account specified
         if account:
@@ -1259,6 +1532,7 @@ async def create_event(
             appt.ReminderMinutesBeforeStart = reminder_minutes
         else:
             appt.ReminderSet = False
+        add_files(appt, attachments)
         appt.Save()
         return json.dumps({
             "status": "created",
@@ -1266,12 +1540,13 @@ async def create_event(
             "start": local_datetime_str(appt.Start),
             "end": local_datetime_str(appt.End),
             "entry_id": appt.EntryID,
+            "attachments": list_attachment_infos(appt),
         }, indent=2, default=str)
 
     try:
         return await bridge.call(
             _create, subject, start, end, location, body, all_day,
-            reminder_minutes, account,
+            reminder_minutes, attachments, account,
         )
     except Exception as e:
         return f"Error creating event: {format_com_error(e)}"
@@ -1290,6 +1565,7 @@ async def create_meeting(
     location: str = "",
     body: str = "",
     optional_attendees: str = "",
+    attachments: list[str] | str | None = None,
     account: str = "",
 ) -> str:
     """Create a meeting and send invitations to attendees.
@@ -1309,6 +1585,9 @@ async def create_meeting(
         body: Optional. Meeting description or agenda.
         optional_attendees: Optional. Optional attendee emails, separated
             by semicolons.
+        attachments: Optional. File paths to attach (list, or one string
+            separated by semicolons; Windows paths or WSL paths such as
+            /mnt/c/... or /home/...).
         account: Optional. Account display name (or substring) to send from.
             Default: primary account. Use list_accounts to see available accounts.
 
@@ -1316,7 +1595,7 @@ async def create_meeting(
         Confirmation that the meeting was created and invitations sent.
     """
     def _create(outlook, namespace, subject, start, end, required_attendees,
-                location, body, optional_attendees, account):
+                location, body, optional_attendees, attachments, account):
         appt = outlook.CreateItem(OL_APPOINTMENT_ITEM)
         # Set sending account
         if account:
@@ -1348,6 +1627,10 @@ async def create_meeting(
                     recip.Type = OL_OPTIONAL
 
         appt.Recipients.ResolveAll()
+        added = add_files(appt, attachments)
+        att_note = (
+            f" Attached: {', '.join(a['filename'] for a in added)}." if added else ""
+        )
 
         if not sending_allowed():
             # Save the meeting with its attendees but don't invite anyone.
@@ -1360,18 +1643,19 @@ async def create_meeting(
                 f"outbound sending is disabled on this server. Open it in "
                 f"Outlook and press Send to invite them, or set "
                 f"{ALLOW_SEND_ENV}=1 in the MCP server's environment."
+                f"{att_note} entry_id: {appt.EntryID}"
             )
 
         appt.Send()
         return (
             f"Meeting '{subject}' created and invitations sent to "
-            f"{required_attendees}"
+            f"{required_attendees}.{att_note}"
         )
 
     try:
         return await bridge.call(
             _create, subject, start, end, required_attendees, location, body,
-            optional_attendees, account,
+            optional_attendees, attachments, account,
         )
     except Exception as e:
         return f"Error creating meeting: {format_com_error(e)}"
@@ -1389,6 +1673,8 @@ async def update_event(
     end: str = "",
     location: str = "",
     body: str = "",
+    add_attachments: list[str] | str | None = None,
+    remove_attachments: list[str] | str | None = None,
     account: str = "",
 ) -> str:
     """Update an existing calendar event.
@@ -1404,13 +1690,21 @@ async def update_event(
         end: Optional. New end time in ISO 8601 format.
         location: Optional. New location.
         body: Optional. New description/notes.
+        add_attachments: Optional. File paths to attach (list, or one string
+            separated by semicolons; Windows or WSL paths).
+        remove_attachments: Optional. Attachments to remove, by filename or
+            by index from list_attachments.
         account: Optional. Account display name (or substring). Only needed
             if entry_id is ambiguous across stores.
+
+    Note: for a meeting with attendees the change is saved on your calendar
+    only; attendees get it when you send the update from Outlook.
 
     Returns:
         Confirmation with updated event details, or an error.
     """
-    def _update(outlook, namespace, entry_id, subject, start, end, location, body, account):
+    def _update(outlook, namespace, entry_id, subject, start, end, location, body,
+                add_attachments, remove_attachments, account):
         if account:
             store = _require_store(namespace, account)
             item = namespace.GetItemFromID(entry_id, store.StoreID)
@@ -1428,6 +1722,8 @@ async def update_event(
             item.Location = location
         if body:
             item.Body = body
+        removed = _remove_attachment_specs(item, remove_attachments)
+        add_files(item, add_attachments)
         item.Save()
         return json.dumps({
             "status": "updated",
@@ -1436,11 +1732,14 @@ async def update_event(
             "end": local_datetime_str(item.End),
             "location": item.Location or "",
             "entry_id": item.EntryID,
+            "removed_attachments": removed,
+            "attachments": list_attachment_infos(item),
         }, indent=2, default=str)
 
     try:
         return await bridge.call(
-            _update, entry_id, subject, start, end, location, body, account,
+            _update, entry_id, subject, start, end, location, body,
+            add_attachments, remove_attachments, account,
         )
     except Exception as e:
         return f"Error updating event: {format_com_error(e)}"
@@ -1718,6 +2017,7 @@ async def create_task(
     due_date: str = "",
     importance: str = "normal",
     reminder_minutes: int = 0,
+    attachments: list[str] | str | None = None,
     account: str = "",
 ) -> str:
     """Create a new task in Outlook.
@@ -1729,6 +2029,9 @@ async def create_task(
         importance: Optional. "low", "normal" (default), or "high".
         reminder_minutes: Optional. Minutes before due date to remind.
             Default 0 (no reminder).
+        attachments: Optional. File paths to attach (list, or one string
+            separated by semicolons; Windows paths or WSL paths such as
+            /mnt/c/... or /home/...).
         account: Optional. Account display name (or substring) to create
             the task in. Default: primary account.
 
@@ -1736,7 +2039,7 @@ async def create_task(
         Confirmation with task subject and entry_id.
     """
     def _create(outlook, namespace, subject, body, due_date, importance,
-                reminder_minutes, account):
+                reminder_minutes, attachments, account):
         task = outlook.CreateItem(OL_TASK_ITEM)
         # Move to correct store's tasks folder if account specified
         if account:
@@ -1756,18 +2059,20 @@ async def create_task(
             task.ReminderMinutesBeforeStart = reminder_minutes
         else:
             task.ReminderSet = False
+        add_files(task, attachments)
         task.Save()
         return json.dumps({
             "status": "created",
             "subject": task.Subject,
             "entry_id": task.EntryID,
             "due_date": local_datetime_str(task.DueDate) if due_date else None,
+            "attachments": list_attachment_infos(task),
         }, indent=2, default=str)
 
     try:
         return await bridge.call(
             _create, subject, body, due_date, importance, reminder_minutes,
-            account,
+            attachments, account,
         )
     except Exception as e:
         return f"Error creating task: {format_com_error(e)}"
@@ -1841,35 +2146,40 @@ async def delete_task(entry_id: str, account: str = "") -> str:
 # =====================================================================
 
 @mcp.tool()
-async def list_attachments(entry_id: str, account: str = "") -> str:
-    """List all attachments on an email or calendar event.
+async def list_attachments(
+    entry_id: str,
+    include_inline: bool = True,
+    account: str = "",
+) -> str:
+    """List the attachments of an email, draft, calendar event or task.
+
+    Outlook-internal entries are left out: a recurring meeting stores each
+    changed occurrence as a hidden "Untitled.msg" attachment on the series,
+    and those are not real attachments. Inline images (signature logos,
+    pasted pictures) are listed with "inline": true.
 
     Args:
-        entry_id: The EntryID of the email or event to check for attachments.
+        entry_id: The EntryID of the item (from list_emails, read_email,
+            list_events, get_event, list_tasks, create_draft, ...). For an
+            occurrence of a recurring event, the series' attachments are
+            shown.
+        include_inline: Include inline images. Default true.
         account: Optional. Account display name (or substring). Only needed
             if entry_id is ambiguous across stores.
 
     Returns:
-        JSON array of attachment objects with index, filename, and size.
+        JSON array: index (use with save_attachment/remove_attachment),
+        filename, size, type ("file", "outlook_item", "link", ...), inline.
     """
-    def _list(outlook, namespace, entry_id, account):
-        if account:
-            store = _require_store(namespace, account)
-            item = namespace.GetItemFromID(entry_id, store.StoreID)
-        else:
-            item = namespace.GetItemFromID(entry_id)
-        results = []
-        for i in range(item.Attachments.Count):
-            att = item.Attachments.Item(i + 1)
-            results.append({
-                "index": i + 1,
-                "filename": att.FileName,
-                "size": att.Size,
-            })
-        return json.dumps(results, indent=2, default=str)
+    def _list(outlook, namespace, entry_id, include_inline, account):
+        item = _get_item(namespace, entry_id, account)
+        return json.dumps(
+            list_attachment_infos(item, include_inline=include_inline),
+            indent=2, default=str,
+        )
 
     try:
-        return await bridge.call(_list, entry_id, account)
+        return await bridge.call(_list, entry_id, include_inline, account)
     except Exception as e:
         return f"Error listing attachments: {format_com_error(e)}"
 
@@ -1877,68 +2187,170 @@ async def list_attachments(entry_id: str, account: str = "") -> str:
 @mcp.tool()
 async def save_attachment(
     entry_id: str,
-    attachment_index: int = 1,
+    attachment_index: int = 0,
+    filename: str = "",
     save_directory: str = "",
     account: str = "",
 ) -> str:
-    """Save an attachment from an email or event to disk.
+    """Save an attachment of an email, event or task to disk.
 
-    Downloads the specified attachment to a local directory.
+    Choose the attachment by filename (exact, or a unique part of it) or by
+    the index list_attachments gives. With neither, the first real
+    attachment is saved. An existing file is never overwritten: a numbered
+    name ("report (2).pdf") is used instead.
 
     Args:
-        entry_id: The EntryID of the email or event containing the attachment.
-        attachment_index: Which attachment to save (1-based index). Default 1
-            (first attachment). Use list_attachments to see available indices.
-        save_directory: Directory to save the file to. Default: user's
-            Downloads folder.
+        entry_id: The EntryID of the item containing the attachment.
+        attachment_index: Optional. Index from list_attachments.
+        filename: Optional. Attachment filename (or unique part of it).
+        save_directory: Directory to save into: a Windows path or a WSL
+            path (/mnt/c/..., /home/...). Created if missing. Default: the
+            user's Downloads folder.
         account: Optional. Account display name (or substring). Only needed
             if entry_id is ambiguous across stores.
 
     Returns:
-        The full file path where the attachment was saved, or an error.
+        JSON with the saved path (and the same path as seen from WSL).
     """
-    def _save(outlook, namespace, entry_id, attachment_index, save_directory, account):
-        if account:
-            store = _require_store(namespace, account)
-            item = namespace.GetItemFromID(entry_id, store.StoreID)
+    def _save(outlook, namespace, entry_id, attachment_index, filename,
+              save_directory, account):
+        item = _get_item(namespace, entry_id, account)
+        if not filename and not attachment_index:
+            infos = list_attachment_infos(item, include_inline=False) or \
+                list_attachment_infos(item, include_inline=True)
+            if not infos:
+                return "Error: this item has no attachments."
+            attachment_index = infos[0]["index"]
+        try:
+            idx, info = find_attachment(item, attachment_index, filename)
+        except LookupError as e:
+            return f"Error: {e}"
+        att = item.Attachments.Item(idx)
+        if att.Type == OL_BY_REFERENCE:
+            return json.dumps({
+                "status": "not_saved",
+                "reason": "This attachment is a link, not a file.",
+                "filename": info["filename"],
+                "link": info.get("link", ""),
+            }, indent=2)
+
+        if save_directory:
+            save_directory = resolve_windows_path(
+                save_directory, must_exist=False, want_dir=True)
         else:
-            item = namespace.GetItemFromID(entry_id)
-        if attachment_index < 1 or item.Attachments.Count < attachment_index:
-            return f"Error: Only {item.Attachments.Count} attachment(s), requested index {attachment_index}"
-
-        att = item.Attachments.Item(attachment_index)
-        if not save_directory:
             save_directory = os.path.join(os.path.expanduser("~"), "Downloads")
-
-        # Resolve to real path before creating
         save_directory = os.path.realpath(save_directory)
         os.makedirs(save_directory, exist_ok=True)
 
         # Strip path separators and dangerous characters from filename
-        safe_name = os.path.basename(att.FileName)
-        safe_name = re.sub(r'[^\w\.\-_ ]', '_', safe_name)
-        if not safe_name:
+        safe_name = os.path.basename(info["filename"] or "")
+        safe_name = re.sub(r'[^\w\.\-_ ()]', '_', safe_name).strip()
+        if not safe_name or safe_name.strip(".") == "":
             safe_name = "attachment"
 
-        save_path = os.path.join(save_directory, safe_name)
-
+        save_path = unique_path(save_directory, safe_name)
         # Ensure final path is still inside the intended directory
-        if not os.path.realpath(save_path).startswith(save_directory + os.sep) and \
-           os.path.realpath(save_path) != save_directory:
+        if os.path.dirname(os.path.realpath(save_path)) != save_directory:
             return "Error: Attachment filename would escape the target directory."
 
         att.SaveAsFile(save_path)
         return json.dumps({
             "status": "saved",
-            "filename": safe_name,
+            "filename": os.path.basename(save_path),
             "path": save_path,
-            "size": att.Size,
+            "wsl_path": to_wsl_path(save_path),
+            "size": os.path.getsize(save_path),
         }, indent=2, default=str)
 
     try:
-        return await bridge.call(_save, entry_id, attachment_index, save_directory, account)
+        return await bridge.call(_save, entry_id, attachment_index, filename,
+                                 save_directory, account)
     except Exception as e:
         return f"Error saving attachment: {format_com_error(e)}"
+
+
+@mcp.tool()
+async def add_attachments(
+    entry_id: str,
+    file_paths: list[str] | str,
+    account: str = "",
+) -> str:
+    """Attach files to an unsent draft, a calendar event or a task.
+
+    Works on drafts (from create_draft, reply_draft or the Drafts folder),
+    appointments/meetings and tasks. Received or sent emails cannot be
+    changed. For a meeting with attendees the files are saved on your
+    calendar only; attendees get them when you send the update in Outlook.
+
+    Args:
+        entry_id: EntryID of the draft, event or task.
+        file_paths: Files to attach — a list, or one string separated by
+            semicolons. Windows paths (C:\\...) or WSL paths (/mnt/c/...,
+            /home/...). Nothing is attached unless every file is found.
+        account: Optional. Account display name (or substring). Only needed
+            if entry_id is ambiguous across stores.
+
+    Returns:
+        JSON with the files added and the item's attachments afterwards.
+    """
+    def _add(outlook, namespace, entry_id, file_paths, account):
+        item = _get_item(namespace, entry_id, account)
+        if err := _check_editable_attachment_target(item):
+            return err
+        added = add_files(item, file_paths)
+        if not added:
+            return "Error: no file paths given."
+        item.Save()
+        return json.dumps({
+            "status": "attached",
+            "added": added,
+            "attachments": list_attachment_infos(item, include_inline=False),
+        }, indent=2, default=str)
+
+    try:
+        return await bridge.call(_add, entry_id, file_paths, account)
+    except Exception as e:
+        return f"Error adding attachments: {format_com_error(e)}"
+
+
+@mcp.tool()
+async def remove_attachment(
+    entry_id: str,
+    attachment: str,
+    account: str = "",
+) -> str:
+    """Remove attachments from an unsent draft, a calendar event or a task.
+
+    Args:
+        entry_id: EntryID of the draft, event or task.
+        attachment: Which attachment(s): a filename (or unique part of one),
+            or an index from list_attachments. Several can be given
+            separated by semicolons.
+        account: Optional. Account display name (or substring). Only needed
+            if entry_id is ambiguous across stores.
+
+    Returns:
+        JSON with the removed filenames and the attachments left.
+    """
+    def _remove(outlook, namespace, entry_id, attachment, account):
+        item = _get_item(namespace, entry_id, account)
+        if err := _check_editable_attachment_target(item):
+            return err
+        try:
+            removed = _remove_attachment_specs(item, attachment)
+        except LookupError as e:
+            return f"Error: {e}"
+        item.Save()
+        return json.dumps({
+            "status": "removed",
+            "removed": removed,
+            "attachments": list_attachment_infos(item, include_inline=False),
+        }, indent=2, default=str)
+
+    try:
+        return await bridge.call(_remove, entry_id, attachment, account)
+    except Exception as e:
+        return f"Error removing attachment: {format_com_error(e)}"
 
 
 # =====================================================================

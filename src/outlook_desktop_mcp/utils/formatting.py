@@ -1,6 +1,7 @@
 """Helpers for extracting and formatting Outlook item data."""
 import re
 
+from outlook_desktop_mcp.utils.attachments import list_attachment_infos
 from outlook_desktop_mcp.tools._folder_constants import (
     BUSY_STATUS_NAMES,
     MEETING_STATUS_NAMES,
@@ -60,8 +61,18 @@ def format_email_full(item, body_max_length: int = 5000) -> dict:
     result = format_email_summary(item)
     result["to"] = item.To or ""
     result["cc"] = item.CC or ""
+    result["bcc"] = getattr(item, "BCC", "") or ""
+    result["is_draft"] = not bool(getattr(item, "Sent", True))
     result["body"] = truncate(item.Body or "", body_max_length)
+    result["attachments"] = _safe_attachments(item)
     return result
+
+
+def _safe_attachments(item) -> list:
+    try:
+        return list_attachment_infos(item, include_inline=False)
+    except Exception:
+        return []
 
 
 # --- Calendar formatting ---
@@ -103,6 +114,7 @@ def format_event_full(item, body_max_length: int = 5000) -> dict:
         item.ReminderMinutesBeforeStart if item.ReminderSet else None
     )
     result["categories"] = item.Categories or ""
+    result["attachments"] = _safe_attachments(item)
     response_status = _safe_response_status(item)
     result["response_status"] = (
         RESPONSE_NAMES.get(response_status, "unknown")
